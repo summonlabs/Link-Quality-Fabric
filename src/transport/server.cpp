@@ -621,7 +621,14 @@ void FabricServer::connection_loop(Socket socket, std::shared_ptr<WakeupPair> wa
 }
 
 Status FabricServer::request_stop() {
-  stop_requested_.store(true);
+  // The flag is set under wait_mutex_. wait() tests it under that mutex before
+  // it blocks; set without the mutex, the flag and the notification below could
+  // fall between that test and the block, the notification was lost, and wait()
+  // never returned although a stop had been requested.
+  {
+    std::lock_guard<std::mutex> wait_guard(wait_mutex_);
+    stop_requested_.store(true);
+  }
   {
     locks::UniqueLock guard(stats_mutex_);
     stats_.stop_requested = true;

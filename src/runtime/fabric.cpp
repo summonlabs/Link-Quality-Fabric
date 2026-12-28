@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <random>
 
 #include "lqf/classify/explain.hpp"
@@ -93,6 +94,62 @@ RecoverySummary summarize(const RecoveryReport& report) {
   return summary;
 }
 
+// Bytes a journal record adds around its body: length, checksum, ordinal, kind.
+constexpr std::size_t kRecordPrefixBytes = 9;
+constexpr std::size_t kRecordOverheadBytes = 8 + kRecordPrefixBytes;
+
+// A replayed record that is older than what the recovered state already holds
+// changes nothing: the live runtime would refuse it the same way.
+bool superseded(const Status& status) {
+  return status.code() == StatusCode::Duplicate || status.code() == StatusCode::Fenced;
+}
+
+// The reasons behind the refusals of one observation.
+ReasonCode invalid_reason(const Observation& observation, const MetricDescriptor& descriptor) {
+  const auto* gauge = as_gauge(observation.reading);
+  const auto* counter = as_counter(observation.reading);
+  if (gauge != nullptr && !is_finite(gauge->value)) {
+    return ReasonCode::NonFiniteSample;
+  }
+  if (counter != nullptr && !counter_value_in_range(counter->value, counter->width)) {
+    return ReasonCode::CounterOutOfRange;
+  }
+  if (descriptor.semantics != observation.semantics()) {
+    return ReasonCode::SemanticsMismatch;
+  }
+  return descriptor.unit != observation.unit ? ReasonCode::UnitMismatch : ReasonCode::None;
+}
+
+ReasonCode admission_reason(const Status& status, const Observation& observation) {
+  if (status.code() == StatusCode::IdMismatch) {
+    return ReasonCode::EvidenceIdMismatch;
+  }
+  if (status.code() == StatusCode::LimitExceeded) {
+    return ReasonCode::IngestLimitReached;
+  }
+  return is_counter(observation.reading) ? ReasonCode::CounterSequenceRegressed : ReasonCode::None;
+}
+
+ReasonCode journal_reason(const Status& status) {
+  if (status.code() == StatusCode::Busy) {
+    return ReasonCode::QueueFull;
+  }
+  return status.code() == StatusCode::LimitExceeded ? ReasonCode::EvidenceTooLarge
+                                                    : ReasonCode::PersistenceDegraded;
+}
+
+// A list the caller wrote is refused when it is too long. The sizes a request
+// merely asks for are cut to the limits, which the answer reports: their
+// defaults must stay usable when an operator lowers a limit.
+Status check_query_bounds(const FabricLimits& limits, std::size_t metrics) {
+  if (metrics > limits.max_metrics_per_query) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "query exceeds the configured limit of " +
+                             std::to_string(limits.max_metrics_per_query) + " metrics");
+  }
+  return Status::success();
+}
+
 }  // namespace
 
 namespace detail {
@@ -149,7 +206,8 @@ Fabric::Fabric(FabricConfig config)
                  ? derive_epoch(clock_->now(), process_identity())
                  : config_.forced_epoch),
       policies_(config_.has_initial_policy ? config_.initial_policy : default_policy_document(),
-                Timestamp{clock_->now().wall_nanos, true}, config_.max_policy_generations),
+                Timestamp{clock_->now().wall_nanos, true},
+                std::min(config_.max_policy_generations, config_.limits.max_policy_generations)),
       capabilities_(config_.limits),
       links_(config_.limits),
       evidence_(config_.limits) {}
@@ -221,7 +279,22 @@ Status Fabric::initialize() {
       if (!applied.ok()) {
         // A record that cannot be applied degrades recovery; it is never
         // silently dropped and never fabricated into the state.
+        recovery_ = reader.report();
         recovery_.degraded = true;
+        recovery_.detail = "record " + text::format_u64(record.ordinal.value()) + " (" +
+                           to_string(record.kind) + ") could not be applied: " + applied.message();
+        recovery_.status = Status::error(applied.code() == StatusCode::LimitExceeded
+                                             ? StatusCode::LimitExceeded
+                                             : StatusCode::Corrupt,
+                                         "journal recovery stopped: " + recovery_.detail);
+        return recovery_.status;
+      }
+      if (record.kind == JournalRecordKind::Snapshot) {
+        records_since_compaction_ = 0;
+        bytes_since_compaction_ = 0;
+      } else {
+        records_since_compaction_ += 1;
+        bytes_since_compaction_ += record.body.size() + kRecordOverheadBytes;
       }
     }
     recovery_ = reader.report();
@@ -238,6 +311,13 @@ Status Fabric::initialize() {
       return Status::error(StatusCode::Corrupt,
                            "journal recovery stopped at unverifiable data: " + recovery_.detail);
     }
+    if (recovery_.limit_reached) {
+      // Records behind the limit were not read. Appending after them would
+      // repeat their ordinals, and a compaction would erase them.
+      recovery_.status = Status::error(StatusCode::LimitExceeded,
+                                       "journal recovery is incomplete: " + recovery_.detail);
+      return recovery_.status;
+    }
     if (recovery_.torn_tail) {
       const Status repaired = reader.repair_torn_tail();
       if (!repaired.ok()) {
@@ -250,7 +330,7 @@ Status Fabric::initialize() {
     recovery_.status = Status::success();
   }
 
-  journal_ = std::make_unique<BackgroundJournal>(config_.journal);
+  journal_ = std::make_shared<BackgroundJournal>(config_.journal);
   status = journal_->open(epoch_, clock_->now());
   if (!status.ok()) {
     return status;
@@ -273,7 +353,9 @@ Status Fabric::initialize() {
 
   if (config_.journal.compact_on_open) {
     status = compact();
-    if (!status.ok() && status.code() != StatusCode::Refused) {
+    // A state too large for one snapshot record stays in the journal as it is.
+    if (!status.ok() && status.code() != StatusCode::Refused &&
+        status.code() != StatusCode::LimitExceeded) {
       return status;
     }
   }
@@ -281,27 +363,49 @@ Status Fabric::initialize() {
   return Status::success();
 }
 
+Status Fabric::journal_admission(std::size_t body_bytes) {
+  if (journal_ == nullptr || !journal_->enabled()) {
+    return Status::success();
+  }
+  Status status = journal_->admission(1);
+  if (status.code() == StatusCode::Busy) {
+    status = Status::error(StatusCode::Busy,
+                           "the journal queue is full; the operation was refused before any state "
+                           "changed");
+  } else if (status.ok() && body_bytes + kRecordPrefixBytes > config_.journal.max_record_bytes) {
+    status = Status::error(StatusCode::LimitExceeded,
+                           "the encoded record exceeds the journal record limit");
+  }
+  if (!status.ok()) {
+    stats_.journal_rejections += 1;
+  }
+  return status;
+}
+
 Status Fabric::journal_append(JournalRecordKind kind, std::string body) {
   if (journal_ == nullptr || !journal_->enabled()) {
     return Status::success();
   }
-  if (!journal_->has_capacity()) {
-    stats_.journal_rejections += 1;
-    persistence_degraded_ = true;
-    return Status::error(StatusCode::Busy,
-                         "the journal queue is full; the record was refused before the state "
-                         "changed");
-  }
+  const std::size_t bytes = body.size() + kRecordOverheadBytes;
   const Status status = journal_->append(kind, next_ordinal_, std::move(body));
   if (!status.ok()) {
     stats_.journal_rejections += 1;
-    persistence_degraded_ = true;
     return status;
   }
   next_ordinal_ = next_ordinal_.next();
   stats_.journal_records += 1;
   records_since_compaction_ += 1;
+  bytes_since_compaction_ += bytes;
   return Status::success();
+}
+
+std::size_t Fabric::drop_evicted() {
+  const std::vector<LinkIdentity> evicted = links_.take_evicted();
+  for (const LinkIdentity& link : evicted) {
+    evidence_.drop_link(link);
+    capabilities_.drop_link(link);
+  }
+  return evicted.size();
 }
 
 Status Fabric::apply_record(const JournalRecord& record, bool /*recovering*/, int depth) {
@@ -313,7 +417,8 @@ Status Fabric::apply_record(const JournalRecord& record, bool /*recovering*/, in
       if (!decoded.ok()) {
         return decoded;
       }
-      return capabilities_.declare(declaration, catalog_);
+      const Status declared = capabilities_.declare(declaration, catalog_);
+      return superseded(declared) ? Status::success() : declared;
     }
     case JournalRecordKind::Policy: {
       PolicyGenerationRecord policy;
@@ -334,7 +439,9 @@ Status Fabric::apply_record(const JournalRecord& record, bool /*recovering*/, in
       if (!decoded.ok()) {
         return decoded;
       }
-      return links_.observe(body.link, body.observed_at, body.received);
+      const Status observed = links_.observe(body.link, body.observed_at, body.received);
+      drop_evicted();
+      return superseded(observed) ? Status::success() : observed;
     }
     case JournalRecordKind::LinkGenerationAdvanced: {
       detail::GenerationBody body;
@@ -344,13 +451,8 @@ Status Fabric::apply_record(const JournalRecord& record, bool /*recovering*/, in
       }
       const Status advanced =
           links_.advance_generation(body.link, body.generation, body.at, body.received);
-      if (!advanced.ok()) {
-        return advanced;
-      }
-      for (const LinkIdentity& evicted : links_.take_evicted()) {
-        evidence_.drop_link(evicted);
-      }
-      return Status::success();
+      drop_evicted();
+      return superseded(advanced) ? Status::success() : advanced;
     }
     case JournalRecordKind::Evidence: {
       EvidenceRecord stored;
@@ -371,24 +473,29 @@ Status Fabric::apply_record(const JournalRecord& record, bool /*recovering*/, in
       // Capability is not re-checked: the record was accepted while it was being
       // journaled, and replay restores state instead of re-deciding it.
       const PolicyGenerationRecord policy = policies_.current();
-      const CounterContinuityConfig counter_config =
+      CounterContinuityConfig counter_config =
           counter_config_for(policy.document, stored.observation.metric);
-      Outcome<IngestOutcome> appended = evidence_.append(stored.observation, stored.received,
-                                                         stored.ordinal, EvidenceOrigin::Recovered,
-                                                         counter_config);
-      if (!appended.ok()) {
-        return appended.status();
+      const std::optional<MetricCapability> capability = capabilities_.capability_of(
+          stored.observation.link, stored.observation.metric, stored.observation.source);
+      if (capability.has_value()) {
+        counter_config.declared_width = capability->counter_width;
       }
       const Status observed =
           links_.observe(stored.observation.link, stored.observation.observed_at, stored.received);
       if (!observed.ok()) {
-        return observed;
+        return superseded(observed) ? Status::success() : observed;
       }
-      for (const LinkIdentity& evicted : links_.take_evicted()) {
-        evidence_.drop_link(evicted);
+      drop_evicted();
+      const Outcome<IngestOutcome> appended = evidence_.append(
+          stored.observation, stored.received, stored.ordinal, EvidenceOrigin::Recovered,
+          counter_config);
+      if (!appended.ok()) {
+        return superseded(appended.status()) ? Status::success() : appended.status();
       }
-      stats_.observations_recovered += 1;
-      stats_.recovered_records += 1;
+      if (appended.value().accepted) {
+        stats_.observations_recovered += 1;
+        stats_.recovered_records += 1;
+      }
       return Status::success();
     }
     case JournalRecordKind::DedupWindow: {
@@ -397,6 +504,9 @@ Status Fabric::apply_record(const JournalRecord& record, bool /*recovering*/, in
       if (!decoded.ok()) {
         return decoded;
       }
+      if (!links_.contains(body.key.link)) {
+        return Status::success();  // the generation is no longer retained
+      }
       return evidence_.seed_dedup_window(body.key, body.entries);
     }
     case JournalRecordKind::Snapshot: {
@@ -404,8 +514,9 @@ Status Fabric::apply_record(const JournalRecord& record, bool /*recovering*/, in
         return Status::error(StatusCode::Corrupt, "nested snapshots are not permitted");
       }
       std::vector<JournalRecord> nested;
-      const Status decoded = decode_record_bundle(record.body, nested,
-                                                  config_.journal.max_recovery_records,
+      // The snapshot is one record of the recovery scan. What it holds is bounded
+      // by its own size: every nested record takes at least 13 bytes.
+      const Status decoded = decode_record_bundle(record.body, nested, record.body.size() / 13,
                                                   config_.journal.max_record_bytes);
       if (!decoded.ok()) {
         return decoded;
@@ -432,6 +543,7 @@ Outcome<CapabilityAck> Fabric::declare_capability(const CapabilityDeclaration& d
   observation_limits.max_origin_bytes = config_.limits.max_string_bytes;
   observation_limits.max_producer_bytes = config_.limits.max_string_bytes;
   observation_limits.max_lanes = 4096;
+
   const Status valid =
       validate_capability(declaration, catalog_, observation_limits,
                           config_.limits.max_metrics_per_capability);
@@ -440,44 +552,44 @@ Outcome<CapabilityAck> Fabric::declare_capability(const CapabilityDeclaration& d
   }
 
   locks::UniqueLock guard(mutex_);
-  if (journal_ != nullptr && journal_->enabled() && !journal_->has_capacity()) {
-    stats_.journal_rejections += 1;
-    persistence_degraded_ = true;
-    return Status::error(StatusCode::Busy,
-                         "the journal queue is full; the declaration was refused before any "
-                         "state changed");
+  if (!open_) {
+    return Status::error(StatusCode::Unavailable, "the fabric is closed");
   }
-  const Status declared = capabilities_.declare(declaration, catalog_);
-  if (declared.code() == StatusCode::Duplicate) {
-    CapabilityAck ack;
-    ack.revision = declaration.revision;
+  CapabilityAck ack;
+  ack.revision = declaration.revision;
+  const Status admissible = capabilities_.check(declaration, catalog_);
+  if (admissible.code() == StatusCode::Duplicate) {
     ack.duplicate = 1;
     stats_.capability_declarations += 1;
     return ack;
   }
-  if (!declared.ok()) {
+  if (!admissible.ok()) {
     stats_.capability_rejections += 1;
-    return declared;
+    if (admissible.code() == StatusCode::LimitExceeded) {
+      stats_.limit_rejections += 1;
+    }
+    return admissible;
   }
+
   std::string body;
   Status status = encode_body(declaration, body, codec_limits_for(config_.limits));
   if (!status.ok()) {
     return status;
   }
-  const IngestOrdinal ordinal = next_ordinal_;
-  const Status journaled = journal_append(JournalRecordKind::Capability, std::move(body));
-  if (!journaled.ok()) {
-    // The declaration is in memory but not durable: report it rather than
-    // pretending the state is persisted.
-    stats_.capability_declarations += 1;
-    CapabilityAck ack;
-    ack.revision = declaration.revision;
-    (void)ordinal;
-    return ack;
+  // The journal takes the record before the state changes: a declaration that
+  // is not on its way to the file is not acknowledged.
+  status = journal_admission(body.size());
+  if (status.ok()) {
+    status = journal_append(JournalRecordKind::Capability, std::move(body));
+  }
+  if (!status.ok()) {
+    return status;
+  }
+  const Status declared = capabilities_.declare(declaration, catalog_);
+  if (!declared.ok()) {
+    return declared;
   }
   stats_.capability_declarations += 1;
-  CapabilityAck ack;
-  ack.revision = declaration.revision;
   return ack;
 }
 
@@ -496,28 +608,36 @@ std::vector<MetricDescriptor> Fabric::metric_catalog() const {
 }
 
 Status Fabric::register_link(const LinkIdentity& link, const Timestamp& observed_at) {
-  if (!open_) {
-    return Status::error(StatusCode::Unavailable, "the fabric is closed");
-  }
   const Status valid = validate_link_identity(link);
   if (!valid.ok()) {
     return valid;
   }
   const ClockReading now = clock_->now();
   const ReceiveStamp received{now.wall_nanos, now.steady_nanos, epoch_};
+
   locks::UniqueLock guard(mutex_);
+  if (!open_) {
+    return Status::error(StatusCode::Unavailable, "the fabric is closed");
+  }
   if (links_.contains(link)) {
     return Status::success();
-  }  if (journal_ != nullptr && journal_->enabled() && !journal_->has_capacity()) {
-    stats_.journal_rejections += 1;
-    persistence_degraded_ = true;
-    return Status::error(StatusCode::Busy,
-                         "the journal queue is full; the operation was refused before any state "
-                         "changed");
   }
-  detail::LinkObservedBody body{link, observed_at, received};
+  Status status = links_.check_observe(link);
+  if (!status.ok()) {
+    if (status.code() == StatusCode::LimitExceeded) {
+      stats_.limit_rejections += 1;
+    }
+    return status;
+  }
+  const detail::LinkObservedBody body{link, observed_at, received};
   std::string encoded;
-  Status status = encode_body(body, encoded, codec_limits_for(config_.limits));
+  status = encode_body(body, encoded, codec_limits_for(config_.limits));
+  if (status.ok()) {
+    status = journal_admission(encoded.size());
+  }
+  if (status.ok()) {
+    status = journal_append(JournalRecordKind::LinkObserved, std::move(encoded));
+  }
   if (!status.ok()) {
     return status;
   }
@@ -525,30 +645,41 @@ Status Fabric::register_link(const LinkIdentity& link, const Timestamp& observed
   if (!status.ok()) {
     return status;
   }
-  for (const LinkIdentity& evicted : links_.take_evicted()) {
-    evidence_.drop_link(evicted);
-  }
+  stats_.history_evictions += drop_evicted();
   stats_.links_registered += 1;
-  return journal_append(JournalRecordKind::LinkObserved, std::move(encoded));
+  return Status::success();
 }
 
 Status Fabric::advance_link_generation(const LinkId& link, LinkGeneration generation,
                                       ReasonCode reason) {
-  if (!open_) {
-    return Status::error(StatusCode::Unavailable, "the fabric is closed");
-  }
   const ClockReading now = clock_->now();
   const Timestamp at{now.wall_nanos, true};
   const ReceiveStamp received{now.wall_nanos, now.steady_nanos, epoch_};
-  locks::UniqueLock guard(mutex_);  if (journal_ != nullptr && journal_->enabled() && !journal_->has_capacity()) {
-    stats_.journal_rejections += 1;
-    persistence_degraded_ = true;
-    return Status::error(StatusCode::Busy,
-                         "the journal queue is full; the operation was refused before any state "
-                         "changed");
-  }  detail::GenerationBody body{link, generation, at, received, reason};
+
+  locks::UniqueLock guard(mutex_);
+  if (!open_) {
+    return Status::error(StatusCode::Unavailable, "the fabric is closed");
+  }
+  Status status = links_.check_advance(link, generation);
+  if (!status.ok()) {
+    if (status.code() == StatusCode::LimitExceeded) {
+      stats_.limit_rejections += 1;
+    }
+    return status;
+  }
+  const std::optional<LinkGeneration> current = links_.current_generation(link);
+  if (current.has_value() && *current == generation) {
+    return Status::success();  // nothing changes, so nothing is recorded
+  }
+  const detail::GenerationBody body{link, generation, at, received, reason};
   std::string encoded;
-  Status status = encode_body(body, encoded, codec_limits_for(config_.limits));
+  status = encode_body(body, encoded, codec_limits_for(config_.limits));
+  if (status.ok()) {
+    status = journal_admission(encoded.size());
+  }
+  if (status.ok()) {
+    status = journal_append(JournalRecordKind::LinkGenerationAdvanced, std::move(encoded));
+  }
   if (!status.ok()) {
     return status;
   }
@@ -556,17 +687,17 @@ Status Fabric::advance_link_generation(const LinkId& link, LinkGeneration genera
   if (!status.ok()) {
     return status;
   }
-  for (const LinkIdentity& evicted : links_.take_evicted()) {
-    evidence_.drop_link(evicted);
-  }
+  stats_.history_evictions += drop_evicted();
   stats_.generations_advanced += 1;
-  return journal_append(JournalRecordKind::LinkGenerationAdvanced, std::move(encoded));
+  return Status::success();
 }
 
 Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
-  if (!open_) {
-    return Status::error(StatusCode::Unavailable, "the fabric is closed");
-  }
+  ReasonCode reason = ReasonCode::None;
+  return ingest_one(observation, reason);
+}
+
+Outcome<IngestOutcome> Fabric::ingest_one(const Observation& observation, ReasonCode& reason) {
   const ClockReading now = clock_->now();
   const ReceiveStamp received{now.wall_nanos, now.steady_nanos, epoch_};
   const CodecLimits codec_limits = codec_limits_for(config_.limits);
@@ -577,9 +708,13 @@ Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
   observation_limits.max_lanes = 4096;
 
   locks::UniqueLock guard(mutex_);
+  if (!open_) {
+    return Status::error(StatusCode::Unavailable, "the fabric is closed");
+  }
   const MetricDescriptor* descriptor = catalog_.find(observation.metric);
   if (descriptor == nullptr) {
     stats_.observations_rejected += 1;
+    reason = ReasonCode::UnknownMetric;
     return Status::error(StatusCode::Unsupported,
                          "metric is not registered in the catalog: " +
                              render_metric_id(observation.metric));
@@ -587,21 +722,26 @@ Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
   const Status valid = validate_observation(observation, descriptor, observation_limits);
   if (!valid.ok()) {
     stats_.observations_rejected += 1;
+    reason = invalid_reason(observation, *descriptor);
     return valid;
   }
 
   const PolicyGenerationRecord policy = policies_.current();
+  CounterContinuityConfig counter_config =
+      counter_config_for(policy.document, observation.metric);
   if (policy.document.require_capability) {
     const std::optional<MetricCapability> capability =
         capabilities_.capability_of(observation.link, observation.metric, observation.source);
     if (!capability.has_value()) {
       stats_.observations_rejected += 1;
+      reason = ReasonCode::CapabilityMissing;
       return Status::error(StatusCode::Rejected,
                            "no capability declaration covers this metric for this source: " +
                                render_metric_id(observation.metric));
     }
     if (capability->unit != observation.unit) {
       stats_.observations_rejected += 1;
+      reason = ReasonCode::UnitMismatch;
       return Status::error(StatusCode::Invalid,
                            "units do not match the declared capability: expected " +
                                std::string(to_string(capability->unit)) + ", received " +
@@ -609,17 +749,20 @@ Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
     }
     if (capability->semantics != observation.semantics()) {
       stats_.observations_rejected += 1;
+      reason = ReasonCode::SemanticsMismatch;
       return Status::error(StatusCode::Invalid,
                            "sample semantics do not match the declared capability");
     }
     if (!observation.lane.is_aggregate()) {
       if (!capability->lanes_declared) {
         stats_.observations_rejected += 1;
+        reason = ReasonCode::LaneNotDeclared;
         return Status::error(StatusCode::Rejected,
                              "the declared capability does not cover per lane evidence");
       }
       if (observation.lane.value().value() >= capability->lane_count) {
         stats_.observations_rejected += 1;
+        reason = ReasonCode::LaneOutOfRange;
         return Status::error(StatusCode::Invalid,
                              "lane exceeds the declared lane count of " +
                                  text::format_u64(capability->lane_count));
@@ -629,6 +772,7 @@ Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
       if (counter->width == CounterWidth::Unspecified &&
           capability->counter_width == CounterWidth::Unspecified) {
         stats_.observations_rejected += 1;
+        reason = ReasonCode::CounterWidthMissing;
         return Status::error(StatusCode::Invalid,
                              "counter evidence must declare a width, here or in the capability");
       }
@@ -636,16 +780,29 @@ Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
           capability->counter_width != CounterWidth::Unspecified &&
           counter->width != capability->counter_width) {
         stats_.observations_rejected += 1;
+        reason = ReasonCode::CounterWidthChanged;
         return Status::error(StatusCode::Invalid,
                              "counter width does not match the declared capability");
+      }
+      counter_config.declared_width = capability->counter_width;
+      if (!counter_value_in_range(counter->value, capability->counter_width)) {
+        stats_.observations_rejected += 1;
+        reason = ReasonCode::CounterOutOfRange;
+        return Status::error(StatusCode::Invalid,
+                             "counter reading does not fit the width the capability declares");
       }
     }
   }
 
   if (observation.observed_at.synchronized && config_.limits.max_observation_age_nanos > 0) {
-    const i64 age = now.wall_nanos - observation.observed_at.unix_nanos;
+    // Only a time far before the epoch overflows the difference.
+    i64 age = 0;
+    if (!checked_sub_i64(now.wall_nanos, observation.observed_at.unix_nanos, age)) {
+      age = observation.observed_at.unix_nanos < 0 ? std::numeric_limits<i64>::max() : 0;
+    }
     if (age > config_.limits.max_observation_age_nanos) {
       stats_.observations_rejected += 1;
+      reason = ReasonCode::EvidenceExpired;
       return Status::error(StatusCode::Stale,
                            "evidence from a synchronized source is older than the configured "
                            "maximum observation age");
@@ -656,76 +813,74 @@ Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
   const bool fenced =
       current.has_value() && observation.link.generation < *current;
 
-  if (journal_ != nullptr && journal_->enabled() && !journal_->has_capacity()) {
+  // Everything that can refuse the evidence is asked before anything changes.
+  const auto refuse = [this, &reason](const Status& status, ReasonCode why) {
+    reason = why;
     stats_.observations_rejected += 1;
-    stats_.journal_rejections += 1;
-    return Status::error(StatusCode::Busy,
-                         "the journal queue is full; evidence was refused before the state "
-                         "changed");
+    if (status.code() == StatusCode::LimitExceeded) {
+      stats_.limit_rejections += 1;
+    }
+    return status;
+  };
+  const Status link_admissible = links_.check_observe(observation.link);
+  if (!link_admissible.ok()) {
+    return refuse(link_admissible, link_admissible.code() == StatusCode::Fenced
+                                       ? ReasonCode::FencedGeneration
+                                       : ReasonCode::IngestLimitReached);
+  }
+  const Status admissible = evidence_.admission(observation);
+  if (!admissible.ok() && admissible.code() != StatusCode::Duplicate) {
+    return refuse(admissible, admission_reason(admissible, observation));
   }
 
-  const bool new_link = !links_.contains(observation.link);
-  const Status observed = links_.observe(observation.link, observation.observed_at, received);
-  if (!observed.ok()) {
-    stats_.observations_rejected += 1;
-    return observed;
-  }
-  for (const LinkIdentity& evicted : links_.take_evicted()) {
-    evidence_.drop_link(evicted);
-    stats_.history_evictions += 1;
-  }
-  stats_.links_observed += 1;
-  if (new_link) {
-    detail::LinkObservedBody body{observation.link, observation.observed_at, received};
+  const bool journaling = journal_ != nullptr && journal_->enabled();
+  IngestOrdinal ordinal = next_ordinal_;
+  if (admissible.ok()) {
+    // The evidence record restores its link on its own, so the separate record
+    // of a new link is only written while the queue has room for both.
+    const bool announce_link =
+        journaling && !links_.contains(observation.link) && journal_->admission(2).ok();
+    if (announce_link) {
+      ordinal = ordinal.next();
+    }
+    const EvidenceRecord stored{observation, received, ordinal, EvidenceOrigin::Live};
     std::string encoded;
-    const Status encoded_status = encode_body(body, encoded, codec_limits);
-    if (!encoded_status.ok()) {
-      stats_.observations_rejected += 1;
-      return encoded_status;
+    Status status = encode_body(stored, encoded, codec_limits);
+    if (status.ok()) {
+      status = journal_admission(encoded.size());
     }
-    const Status link_journal = journal_append(JournalRecordKind::LinkObserved, std::move(encoded));
-    if (!link_journal.ok() && link_journal.code() != StatusCode::Refused) {
-      stats_.observations_rejected += 1;
-      return link_journal;
+    if (status.ok() && announce_link) {
+      const detail::LinkObservedBody body{observation.link, observation.observed_at, received};
+      std::string link_encoded;
+      status = encode_body(body, link_encoded, codec_limits);
+      if (status.ok()) {
+        status = journal_append(JournalRecordKind::LinkObserved, std::move(link_encoded));
+      }
     }
+    if (status.ok()) {
+      status = journal_append(JournalRecordKind::Evidence, std::move(encoded));
+    }
+    if (!status.ok()) {
+      return refuse(status, journal_reason(status));
+    }
+    if (!journaling) {
+      // Without a journal the ordinal still advances so that window ordering is
+      // deterministic; nothing is persisted and nothing claims to be.
+      next_ordinal_ = next_ordinal_.next();
+    }
+    const Status observed = links_.observe(observation.link, observation.observed_at, received);
+    if (!observed.ok()) {
+      return refuse(observed, ReasonCode::IngestLimitReached);
+    }
+    stats_.history_evictions += drop_evicted();
+    stats_.links_observed += 1;
   }
 
-  const IngestOrdinal ordinal = next_ordinal_;
-  const CounterContinuityConfig counter_config =
-      counter_config_for(policy.document, observation.metric);
-  Outcome<IngestOutcome> appended = evidence_.append(observation, received, ordinal,
-                                                      EvidenceOrigin::Live, counter_config);
+  const Outcome<IngestOutcome> appended = evidence_.append(
+      observation, received, ordinal, EvidenceOrigin::Live, counter_config);
   if (!appended.ok()) {
-    stats_.observations_rejected += 1;
-    return appended.status();
+    return refuse(appended.status(), admission_reason(appended.status(), observation));
   }
-
-  EvidenceRecord stored;
-  stored.observation = observation;
-  stored.received = received;
-  stored.ordinal = ordinal;
-  stored.origin = EvidenceOrigin::Live;
-  std::string encoded;
-  const Status encoded_status = encode_body(stored, encoded, codec_limits);
-  if (!encoded_status.ok()) {
-    stats_.observations_rejected += 1;
-    return encoded_status;
-  }
-  const Status journaled = journal_append(JournalRecordKind::Evidence, std::move(encoded));
-  if (journal_ == nullptr || !journal_->enabled()) {
-    // Without a journal the ordinal still advances so that window ordering is
-    // deterministic; nothing is persisted and nothing claims to be.
-    next_ordinal_ = next_ordinal_.next();
-  }
-  if (!journaled.ok() && journaled.code() != StatusCode::Refused) {
-    // The evidence is in memory but not durable. It stays queryable and is
-    // reported as such; nothing is silently dropped.
-    stats_.observations_accepted += 1;
-    IngestOutcome outcome = appended.value();
-    outcome.reason = ReasonCode::PersistenceDegraded;
-    return outcome;
-  }
-
   IngestOutcome outcome = appended.value();
   if (outcome.duplicate) {
     stats_.observations_duplicate += 1;
@@ -754,17 +909,21 @@ Outcome<IngestOutcome> Fabric::ingest(const Observation& observation) {
 
 Outcome<BatchOutcome> Fabric::ingest_batch(const std::vector<Observation>& observations) {
   if (observations.size() > config_.limits.max_evidence_batch) {
+    locks::UniqueLock guard(mutex_);
+    stats_.limit_rejections += 1;
     return Status::error(StatusCode::LimitExceeded,
                          "batch exceeds the configured evidence batch limit of " +
                              std::to_string(config_.limits.max_evidence_batch));
   }
   BatchOutcome batch;
   for (const Observation& observation : observations) {
-    Outcome<IngestOutcome> outcome = ingest(observation);
+    ReasonCode reason = ReasonCode::None;
+    Outcome<IngestOutcome> outcome = ingest_one(observation, reason);
     if (!outcome.ok()) {
       batch.rejected += 1;
       if (batch.first_code == StatusCode::Ok) {
         batch.first_code = outcome.status().code();
+        batch.first_reason = reason;
       }
       continue;
     }
@@ -777,6 +936,7 @@ Outcome<BatchOutcome> Fabric::ingest_batch(const std::vector<Observation>& obser
       batch.accepted += 1;
     }
   }
+  locks::UniqueLock guard(mutex_);
   stats_.ingest_batches += 1;
   return batch;
 }
@@ -786,6 +946,10 @@ Outcome<LinkQualityReport> Fabric::query(const QualityQuery& request) const {
   const Status valid = validate_link_identity(request.link);
   if (!valid.ok()) {
     return valid;
+  }
+  const Status bounded = check_query_bounds(config_.limits, request.metrics.size());
+  if (!bounded.ok()) {
+    return bounded;
   }
   const ClockReading now = clock_->now();
   locks::SharedLock guard(mutex_);
@@ -820,6 +984,10 @@ Outcome<WindowResult> Fabric::window(const WindowQuery& request) const {
   const ClockReading now = clock_->now();
   if (request.assess_as_of && request.as_of_steady_nanos > now.steady_nanos) {
     return Status::error(StatusCode::Invalid, "as-of instant is in the future");
+  }
+  if (request.assess_as_of && request.as_of_steady_nanos < 0) {
+    return Status::error(StatusCode::Invalid,
+                         "as-of instant is before the start of this process incarnation");
   }
   locks::SharedLock guard(mutex_);
   WindowResult result;
@@ -866,6 +1034,10 @@ Outcome<Explanation> Fabric::explain(const QualityQuery& request) const {
   if (!valid.ok()) {
     return valid;
   }
+  const Status bounded = check_query_bounds(config_.limits, request.metrics.size());
+  if (!bounded.ok()) {
+    return bounded;
+  }
   const ClockReading now = clock_->now();
   locks::SharedLock guard(mutex_);
   PolicyGenerationRecord policy = policies_.current();
@@ -898,32 +1070,46 @@ Outcome<InspectionReport> Fabric::inspect(const InspectionFilter& filter) const 
 }
 
 Outcome<PolicyStamp> Fabric::publish_policy(const PolicyDocument& document) {
+  const ClockReading now = clock_->now();
+  const Timestamp published_at{now.wall_nanos, true};
+  locks::UniqueLock guard(mutex_);
   if (!open_) {
     return Status::error(StatusCode::Unavailable, "the fabric is closed");
   }
-  const ClockReading now = clock_->now();
-  locks::UniqueLock guard(mutex_);  if (journal_ != nullptr && journal_->enabled() && !journal_->has_capacity()) {
-    stats_.journal_rejections += 1;
-    persistence_degraded_ = true;
-    return Status::error(StatusCode::Busy,
-                         "the journal queue is full; the operation was refused before any state "
-                         "changed");
-  }  Outcome<PolicyGenerationRecord> published =
-      policies_.publish(document, Timestamp{now.wall_nanos, true}, catalog_,
-                        config_.limits.max_policy_rules, config_.limits.max_bands_per_rule);
-  if (!published.ok()) {
+  const Status valid = validate_policy(document, catalog_, config_.limits.max_policy_rules,
+                                       config_.limits.max_bands_per_rule);
+  if (!valid.ok()) {
     stats_.policy_rejections += 1;
-    return published.status();
+    if (valid.code() == StatusCode::LimitExceeded) {
+      stats_.limit_rejections += 1;
+    }
+    return valid;
   }
+  // The record of the generation that publish creates below. It goes to the
+  // journal first: a generation that is not on its way to the file never takes
+  // effect.
+  PolicyGenerationRecord record;
+  record.stamp.id = document.id;
+  record.stamp.generation = policies_.current().stamp.generation.next();
+  record.stamp.content_hash = Sha256::hex(Sha256::digest(canonical_policy_text(document)));
+  record.published_at = published_at;
+  record.document = document;
   std::string body;
-  const Status encoded = encode_body(published.value(), body, codec_limits_for(config_.limits));
-  if (!encoded.ok()) {
-    return encoded;
+  Status status = encode_body(record, body, codec_limits_for(config_.limits));
+  if (status.ok()) {
+    status = journal_admission(body.size());
   }
-  const Status journaled = journal_append(JournalRecordKind::Policy, std::move(body));
-  if (!journaled.ok() && journaled.code() != StatusCode::Refused) {
-    stats_.policy_publications += 1;
-    return published.value().stamp;
+  if (status.ok()) {
+    status = journal_append(JournalRecordKind::Policy, std::move(body));
+  }
+  if (!status.ok()) {
+    return status;
+  }
+  const Outcome<PolicyGenerationRecord> published =
+      policies_.publish(document, published_at, catalog_, config_.limits.max_policy_rules,
+                        config_.limits.max_bands_per_rule);
+  if (!published.ok()) {
+    return published.status();
   }
   stats_.policy_publications += 1;
   return published.value().stamp;
@@ -949,10 +1135,20 @@ Outcome<PolicyGenerationRecord> Fabric::policy_document(PolicyGeneration generat
 }
 
 Status Fabric::flush() {
-  if (journal_ == nullptr || !journal_->enabled()) {
+  if (!config_.journal.enabled) {
     return Status::error(StatusCode::Refused, "persistence is disabled");
   }
-  return journal_->flush();
+  // The journal is kept alive by this copy while a close replaces the member,
+  // and the state lock is not held while the writer catches up.
+  std::shared_ptr<BackgroundJournal> journal;
+  {
+    locks::SharedLock guard(mutex_);
+    journal = journal_;
+  }
+  if (journal == nullptr) {
+    return Status::error(StatusCode::Unavailable, "the fabric is closed");
+  }
+  return journal->flush();
 }
 
 Status Fabric::build_snapshot(std::string& out, IngestOrdinal& ordinal) const {
@@ -1022,10 +1218,13 @@ Status Fabric::build_snapshot(std::string& out, IngestOrdinal& ordinal) const {
 }
 
 Status Fabric::compact() {
-  if (journal_ == nullptr || !journal_->enabled()) {
+  if (!config_.journal.enabled) {
     return Status::error(StatusCode::Refused, "persistence is disabled");
   }
   locks::UniqueLock guard(mutex_);
+  if (journal_ == nullptr) {
+    return Status::error(StatusCode::Unavailable, "the fabric is closed");
+  }
   std::string body;
   IngestOrdinal ordinal;
   const Status built = build_snapshot(body, ordinal);
@@ -1036,6 +1235,7 @@ Status Fabric::compact() {
   if (status.ok()) {
     stats_.compactions += 1;
     records_since_compaction_ = 0;
+    bytes_since_compaction_ = 0;
   }
   return status;
 }
@@ -1044,10 +1244,17 @@ void Fabric::maybe_compact() {
   if (journal_ == nullptr || !journal_->enabled()) {
     return;
   }
-  if (config_.journal.compact_after_records == 0 ||
-      records_since_compaction_ < config_.journal.compact_after_records) {
+  const bool records_due = config_.journal.compact_after_records != 0 &&
+                           records_since_compaction_ >= config_.journal.compact_after_records;
+  const bool bytes_due = config_.journal.compact_after_bytes != 0 &&
+                         bytes_since_compaction_ >= config_.journal.compact_after_bytes;
+  if (!records_due && !bytes_due) {
     return;
   }
+  // A compaction that is refused is tried again after the same amount of new
+  // records, not with every record that follows.
+  records_since_compaction_ = 0;
+  bytes_since_compaction_ = 0;
   std::string body;
   IngestOrdinal ordinal;
   const Status built = build_snapshot(body, ordinal);
@@ -1057,24 +1264,25 @@ void Fabric::maybe_compact() {
   const Status status = journal_->compact(ordinal, std::move(body));
   if (status.ok()) {
     stats_.compactions += 1;
-    records_since_compaction_ = 0;
   }
 }
 
 Status Fabric::close() {
-  std::unique_ptr<BackgroundJournal> journal;
-  {
-    locks::UniqueLock guard(mutex_);
-    if (!open_ && journal_ == nullptr) {
-      return Status::success();
+  // One caller stops the journal. The others wait for it and get its result, so
+  // no close reports success before the data is safe or after it was lost.
+  std::call_once(close_once_, [this]() {
+    std::shared_ptr<BackgroundJournal> journal;
+    {
+      locks::UniqueLock guard(mutex_);
+      open_ = false;
+      journal = std::move(journal_);
+      journal_ = nullptr;
     }
-    open_ = false;
-    journal = std::move(journal_);
-  }
-  if (journal == nullptr) {
-    return Status::success();
-  }
-  return journal->stop();
+    if (journal != nullptr) {
+      close_status_ = journal->stop();
+    }
+  });
+  return close_status_;
 }
 
 FabricStats Fabric::stats() const {
@@ -1093,7 +1301,8 @@ FabricStats Fabric::stats() const {
   copy.recovery = summarize(recovery_);
   if (journal_ != nullptr) {
     const JournalStats journal = journal_->stats();
-    copy.journal_enabled = journal.open;
+    // A journal whose writer failed no longer persists anything.
+    copy.journal_enabled = journal.open && journal_->admission(0).ok();
     copy.journal_records = journal.records_written;
     copy.journal_bytes = journal.bytes_written;
     copy.journal_rejections += journal.rejected_appends;

@@ -17,6 +17,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <vector>
 
 #include "lqf/domain/classification.hpp"
@@ -84,6 +85,11 @@ class EvidenceStore {
                               IngestOrdinal ordinal, EvidenceOrigin origin,
                               const CounterContinuityConfig& counter_config);
 
+  // What a live append would answer, without changing anything: success when the
+  // observation would be stored, Duplicate when it already was, otherwise the
+  // refusal.
+  [[nodiscard]] Status admission(const Observation& observation) const;
+
   [[nodiscard]] const StreamState* find(const StreamKey& key) const;
   [[nodiscard]] std::vector<const StreamState*> streams_for(const LinkIdentity& link,
                                                             const MetricId& metric) const;
@@ -120,12 +126,16 @@ class EvidenceStore {
   void clear() noexcept;
 
  private:
-  [[nodiscard]] bool admit_stream(const StreamKey& key);
+  [[nodiscard]] Status check_stream(const StreamKey& key, EvidenceOrigin origin) const;
+  [[nodiscard]] Status check_sequence(const StreamState& stream,
+                                      const Observation& observation) const;
+  StreamState& create_stream(const StreamKey& key);
 
   const FabricLimits limits_;
   std::map<StreamKey, StreamState> streams_{};
   std::deque<EvidenceRecord> history_{};
   std::map<LinkIdentity, std::size_t> streams_per_link_{};
+  std::map<LinkIdentity, std::set<SourceId>> sources_per_link_{};
 };
 
 LQF_API u64 evidence_digest(const Observation& observation);

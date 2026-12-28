@@ -68,6 +68,8 @@ class LQF_API Writer {
   }
 
  private:
+  void put_le(u64 value, std::size_t bytes);
+
   std::string buffer_{};
   CodecLimits limits_{};
   Status status_{};
@@ -377,13 +379,16 @@ void Decoder::field(T& value) {
       reader_.fail(StatusCode::Protocol, "item count exceeds the remaining input");
       return;
     }
+    // The list grows with the input that is really there: an element takes far
+    // more memory than the single byte a hostile count has to pay for it.
     value.clear();
-    value.resize(count);
-    for (auto& element : value) {
+    for (u32 index = 0; index < count; ++index) {
+      typename U::value_type element{};
       field(element);
       if (!reader_.ok()) {
         return;
       }
+      value.push_back(std::move(element));
     }
   } else if constexpr (detail::is_variant<U>::value) {
     u8 index = 0;

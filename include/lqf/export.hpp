@@ -15,16 +15,12 @@
 #define LQF_EXPORT_HPP
 
 // Shared-library visibility. The library is built as a static archive by
-// default; when built shared, only first-party symbols are exported.
-#if defined(_WIN32) && defined(LQF_SHARED)
-#if defined(LQF_BUILDING_LIBRARY)
-#define LQF_API __declspec(dllexport)
-#else
-#define LQF_API __declspec(dllimport)
-#endif
-#else
+// default.
+//
+// An exported class with members of the standard library is warning C4251, which
+// is an error here. On Windows every symbol therefore leaves the library through
+// a module definition file (WINDOWS_EXPORT_ALL_SYMBOLS), and nothing is marked.
 #define LQF_API
-#endif
 
 #define LQF_NODISCARD [[nodiscard]]
 

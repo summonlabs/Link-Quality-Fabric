@@ -14,8 +14,8 @@
 #ifndef LQF_CORE_CLOCK_HPP
 #define LQF_CORE_CLOCK_HPP
 
-#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "lqf/core/checked.hpp"
@@ -70,12 +70,21 @@ class LQF_API ManualClock final : public Clock {
   void advance_nanos(i64 delta);
   void advance_millis(i64 delta) { advance_nanos(delta * 1'000'000LL); }
   void advance_seconds(i64 delta) { advance_nanos(delta * 1'000'000'000LL); }
-  void set_wall_nanos(i64 wall_nanos) { wall_nanos_.store(wall_nanos); }
-  void set_steady_nanos(i64 steady_nanos) { steady_nanos_.store(steady_nanos); }
+  void set_wall_nanos(i64 wall_nanos) {
+    const std::lock_guard<std::mutex> guard(mutex_);
+    wall_nanos_ = wall_nanos;
+  }
+  void set_steady_nanos(i64 steady_nanos) {
+    const std::lock_guard<std::mutex> guard(mutex_);
+    steady_nanos_ = steady_nanos;
+  }
 
  private:
-  std::atomic<i64> wall_nanos_{0};
-  std::atomic<i64> steady_nanos_{0};
+  // One lock for both values: a reading taken while the clock advances must not
+  // pair the wall time of one instant with the monotonic time of another.
+  mutable std::mutex mutex_{};
+  i64 wall_nanos_{0};
+  i64 steady_nanos_{0};
 };
 
 LQF_API std::shared_ptr<Clock> make_system_clock();

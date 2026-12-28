@@ -85,6 +85,9 @@ struct CounterContinuityConfig {
   double wrap_ceiling_fraction{0.75};
   double wrap_floor_fraction{0.25};
   i64 max_gap_nanos{60'000'000'000LL};
+  // Width the capability declared for this counter. It applies to a reading
+  // that does not state a width of its own.
+  CounterWidth declared_width{CounterWidth::Unspecified};
 };
 
 // Continuity tracker for one counter stream: one link generation, one source

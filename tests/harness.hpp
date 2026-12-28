@@ -154,6 +154,7 @@ int run_node(const NodeOptions& options);
 struct TestOptions {
   std::string suite{};
   std::string filter{};
+  std::string exact{};
   u64 seed{0x5EED1234ULL};
   u64 iterations{0};
   bool list{false};
@@ -230,8 +231,8 @@ struct Fixture {
 
 #define LQF_CHECK_EQ(lhs, rhs)                                                          \
   do {                                                                                  \
-    const auto& lqf_lhs = (lhs);                                                        \
-    const auto& lqf_rhs = (rhs);                                                        \
+    const auto lqf_lhs = (lhs);                                                         \
+    const auto lqf_rhs = (rhs);                                                         \
     if (!(lqf_lhs == lqf_rhs)) {                                                        \
       ::lqf::test::fail(__FILE__, __LINE__,                                             \
                         std::string("expected equality: " #lhs " == " #rhs));           \

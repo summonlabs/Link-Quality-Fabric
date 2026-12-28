@@ -88,6 +88,11 @@ class LQF_API JournalReader {
   JournalReader& operator=(const JournalReader&) = delete;
 
   Outcome<RecoveryReport> open(const std::string& path, const JournalConfig& config);
+  // Opens a journal for reading only. Nothing is created, repaired or removed,
+  // so the journal of a running process can be inspected. NotFound when there is
+  // no file.
+  Outcome<RecoveryReport> open_for_inspection(const std::string& path, const JournalConfig& config);
+
   Outcome<bool> next(JournalRecord& out);
   // Conservative repair: only a torn tail (a short read at end of file) is
   // truncated. A checksum failure anywhere else leaves the file untouched and
@@ -104,6 +109,11 @@ class LQF_API JournalReader {
   // checksum validate. A damaged record with intact records after it is
   // corruption, not a torn tail, and recovery must not truncate it away.
   [[nodiscard]] bool intact_record_follows(i64 from_offset);
+  void begin(const std::string& path, const JournalConfig& config);
+  Outcome<RecoveryReport> read_header();
+  // Ends the replay at damage: with intact records behind it the history cannot
+  // be trusted, without them it is the torn tail of an interrupted write.
+  void stop_at_damage(const char* torn, const char* followed);
   std::FILE* file_{nullptr};
   std::string path_{};
   RecoveryReport report_{};
@@ -112,6 +122,7 @@ class LQF_API JournalReader {
   bool have_ordinal_{false};
   u64 expected_ordinal_{0};
   bool reached_end_{false};
+  bool read_only_{false};
 };
 
 struct JournalStats {
@@ -145,6 +156,10 @@ class LQF_API BackgroundJournal {
   // check cannot race with another producer and a refused record never leaves
   // the state ahead of persistence.
   [[nodiscard]] bool has_capacity() const;
+  // Why `records` more records would be refused right now: the failure of the
+  // writer, a closed journal, or a queue without that much room. The writer only
+  // drains the queue, so a success holds until the caller appends.
+  [[nodiscard]] Status admission(std::size_t records) const;
   [[nodiscard]] JournalStats stats() const;
   [[nodiscard]] bool enabled() const noexcept { return config_.enabled; }
   [[nodiscard]] u64 file_size_bytes() const;
@@ -167,6 +182,9 @@ class LQF_API BackgroundJournal {
   bool failed_{false};
   Status failure_{};
   JournalStats stats_{};
+  // What the header of the journal says about its producer; kept by compaction.
+  u64 header_epoch_{0};
+  i64 header_created_nanos_{0};
   u64 last_ordinal_written_{0};
   u64 expected_ordinal_{0};
   bool has_expected_ordinal_{false};

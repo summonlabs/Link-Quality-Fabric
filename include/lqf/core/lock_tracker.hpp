@@ -53,7 +53,12 @@ LQF_API void reset_tracking() noexcept;
 
 namespace detail {
 LQF_API void before_acquire(const void* id, const char* name, LockMode mode) noexcept;
+// An attempt that never blocks cannot close a cycle, so it records no order.
+LQF_API void before_try_acquire(const void* id, const char* name) noexcept;
 LQF_API void after_release(const void* id) noexcept;
+// Called when a lock is destroyed. Its address can be used again by another
+// lock, which must not inherit the recorded order of the old one.
+LQF_API void forget(const void* id) noexcept;
 LQF_API std::size_t held_depth() noexcept;
 }  // namespace detail
 
@@ -63,7 +68,7 @@ LQF_API std::size_t held_depth() noexcept;
 class LQF_API TrackedMutex {
  public:
   explicit TrackedMutex(const char* name) noexcept : name_(name) {}
-  ~TrackedMutex() = default;
+  ~TrackedMutex() { detail::forget(this); }
 
   TrackedMutex(const TrackedMutex&) = delete;
   TrackedMutex& operator=(const TrackedMutex&) = delete;
@@ -75,7 +80,7 @@ class LQF_API TrackedMutex {
     mutex_.lock();
   }
   bool try_lock() {
-    detail::before_acquire(this, name_, LockMode::Exclusive);
+    detail::before_try_acquire(this, name_);
     if (mutex_.try_lock()) {
       return true;
     }
@@ -91,7 +96,7 @@ class LQF_API TrackedMutex {
     mutex_.lock_shared();
   }
   bool try_lock_shared() {
-    detail::before_acquire(this, name_, LockMode::Shared);
+    detail::before_try_acquire(this, name_);
     if (mutex_.try_lock_shared()) {
       return true;
     }

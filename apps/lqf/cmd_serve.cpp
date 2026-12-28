@@ -127,6 +127,7 @@ int run_serve(const std::vector<std::string>& argv) {
   std::cout.flush();
 
   server.wait();
+  const bool requested = server.stats().stop_requested;
   const Status stopped = server.stop();
   if (!stopped.ok()) {
     return report_failure(stopped);
@@ -134,6 +135,9 @@ int run_serve(const std::vector<std::string>& argv) {
   const Status closed = fabric.value()->close();
   if (!closed.ok()) {
     return report_failure(closed);
+  }
+  if (!requested) {
+    return report_failure(StatusCode::Io, "the server stopped accepting connections on its own");
   }
   std::cout << "stopped " << server.port() << "\n";
   return kExitOk;

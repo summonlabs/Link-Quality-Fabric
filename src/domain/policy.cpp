@@ -25,9 +25,15 @@ namespace lqf {
 namespace {
 
 constexpr double kNegativeInfinity = -std::numeric_limits<double>::infinity();
-constexpr double kPositiveInfinity = std::numeric_limits<double>::infinity();
 
 bool state_is_valid(QualityState state) { return state <= QualityState::Conflicting; }
+
+// The states a band may assert. Every other state is a statement about the
+// evidence (none, too old, contradictory), which a threshold cannot make.
+bool state_comes_from_bands(QualityState state) {
+  return state == QualityState::Healthy || state == QualityState::Marginal ||
+         state == QualityState::Degraded || state == QualityState::Severe;
+}
 
 void append_double(std::string& out, double value) {
   if (std::isinf(value)) {
@@ -41,7 +47,9 @@ void append_double(std::string& out, double value) {
   out.append(text::format_double(value));
 }
 
-Status validate_bands(const MetricRule& rule, std::size_t max_bands) {
+// A committed document was accepted by the build that journaled it: rules that
+// were added later apply to new publications only, never to recovery.
+Status validate_bands(const MetricRule& rule, std::size_t max_bands, bool committed) {
   if (rule.bands.empty()) {
     return Status::error(StatusCode::Invalid,
                          "rule has no bands: " + render_metric_id(rule.metric));
@@ -64,6 +72,21 @@ Status validate_bands(const MetricRule& rule, std::size_t max_bands) {
     if (!state_is_valid(band.state)) {
       return Status::error(StatusCode::Invalid,
                            "band state is out of range: " + band.id.value());
+    }
+    if (!committed) {
+      const Status id_status =
+          validate_identity_text(band.id.value(), kMaxIdentityBytes, "band id");
+      if (!id_status.ok()) {
+        return id_status;
+      }
+      if (band.label.size() > kMaxIdentityBytes) {
+        return Status::error(StatusCode::Invalid, "band label is too long: " + band.id.value());
+      }
+      if (!state_comes_from_bands(band.state)) {
+        return Status::error(StatusCode::Invalid,
+                             "a band must classify as healthy, marginal, degraded or severe: " +
+                                 band.id.value());
+      }
     }
     if (std::isnan(band.lower)) {
       return Status::error(StatusCode::Invalid, "band lower bound is NaN: " + band.id.value());
@@ -105,9 +128,8 @@ Status validate_bands(const MetricRule& rule, std::size_t max_bands) {
   return Status::success();
 }
 
-bool metric_in_list(const std::vector<MetricId>& metrics, const MetricId& metric) {
-  return std::find(metrics.begin(), metrics.end(), metric) != metrics.end();
-}
+Status validate_document(const PolicyDocument& document, const MetricCatalog& catalog,
+                         std::size_t max_rules, std::size_t max_bands_per_rule, bool committed);
 
 }  // namespace
 
@@ -156,6 +178,13 @@ const MetricRule* PolicyDocument::find_rule(const MetricId& metric) const noexce
 
 Status validate_policy(const PolicyDocument& document, const MetricCatalog& catalog,
                        std::size_t max_rules, std::size_t max_bands_per_rule) {
+  return validate_document(document, catalog, max_rules, max_bands_per_rule, false);
+}
+
+namespace {
+
+Status validate_document(const PolicyDocument& document, const MetricCatalog& catalog,
+                         std::size_t max_rules, std::size_t max_bands_per_rule, bool committed) {
   Status status = validate_identity_text(document.id.value(), kMaxIdentityBytes, "policy id");
   if (!status.ok()) {
     return status;
@@ -179,6 +208,10 @@ Status validate_policy(const PolicyDocument& document, const MetricCatalog& cata
       return Status::error(StatusCode::Unsupported,
                            "rule references a metric that is not in the catalog: " +
                                render_metric_id(rule.metric));
+    }
+    if (rule.basis > MetricBasis::CounterDelta) {
+      return Status::error(StatusCode::Invalid,
+                           "rule basis is out of range: " + render_metric_id(rule.metric));
     }
     if (descriptor->semantics == SampleSemantics::Gauge && rule.basis != MetricBasis::GaugeValue) {
       return Status::error(StatusCode::Invalid,
@@ -216,7 +249,7 @@ Status validate_policy(const PolicyDocument& document, const MetricCatalog& cata
                            "wrap floor fraction must be below the ceiling fraction: " +
                                render_metric_id(rule.metric));
     }
-    status = validate_bands(rule, max_bands_per_rule);
+    status = validate_bands(rule, max_bands_per_rule, committed);
     if (!status.ok()) {
       return status;
     }
@@ -248,6 +281,7 @@ Status validate_policy(const PolicyDocument& document, const MetricCatalog& cata
   if (document.freshness.min_rate_interval_nanos < 0) {
     return Status::error(StatusCode::Invalid, "minimum rate interval must not be negative");
   }
+  std::set<MetricFamily> families;
   for (const auto& entry : document.freshness.family_validity_nanos) {
     if (entry.first >= MetricFamily::Count) {
       return Status::error(StatusCode::Invalid, "freshness override family is out of range");
@@ -257,6 +291,10 @@ Status validate_policy(const PolicyDocument& document, const MetricCatalog& cata
                            "freshness override must be positive for family " +
                                std::string(to_string(entry.first)));
     }
+    if (!families.insert(entry.first).second && !committed) {
+      return Status::error(StatusCode::Invalid, "duplicate freshness override for family " +
+                                                    std::string(to_string(entry.first)));
+    }
   }
   if (!document.aggregation.severity.is_total_order()) {
     return Status::error(StatusCode::Invalid,
@@ -264,6 +302,8 @@ Status validate_policy(const PolicyDocument& document, const MetricCatalog& cata
   }
   return Status::success();
 }
+
+}  // namespace
 
 std::string canonical_policy_text(const PolicyDocument& document) {
   std::string out;
@@ -279,8 +319,8 @@ std::string canonical_policy_text(const PolicyDocument& document) {
   out.append(text::format_i64(document.freshness.min_rate_interval_nanos));
   out.push_back('\n');
   std::vector<std::pair<MetricFamily, i64>> overrides = document.freshness.family_validity_nanos;
-  std::sort(overrides.begin(), overrides.end(),
-            [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+  std::stable_sort(overrides.begin(), overrides.end(),
+                   [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
   for (const auto& entry : overrides) {
     out.append("freshness-family ");
     out.append(to_string(entry.first));
@@ -333,6 +373,15 @@ std::string canonical_policy_text(const PolicyDocument& document) {
       }
       out.push_back(' ');
       out.append(to_string(band.state));
+      if (!band.label.empty()) {
+        // The length keeps a label that contains spaces or line breaks from
+        // reading like other parts of the document. A document without labels
+        // keeps the hash it always had.
+        out.append(" label ");
+        out.append(text::format_u64(band.label.size()));
+        out.push_back(':');
+        out.append(band.label);
+      }
       out.push_back('\n');
     }
   }
@@ -486,6 +535,7 @@ Status PolicyRegistry::validate_and_install(const PolicyDocument& document, Time
   record.published_at = published_at;
   record.document = document;
   generations_.push_back(record);
+  initial_only_ = false;
   while (generations_.size() > max_generations_) {
     generations_.erase(generations_.begin());
   }
@@ -510,12 +560,22 @@ Outcome<PolicyGenerationRecord> PolicyRegistry::publish(const PolicyDocument& do
 Status PolicyRegistry::restore(const PolicyGenerationRecord& record, const MetricCatalog& catalog,
                                std::size_t max_rules, std::size_t max_bands_per_rule) {
   const Status validation =
-      validate_policy(record.document, catalog, max_rules, max_bands_per_rule);
+      validate_document(record.document, catalog, max_rules, max_bands_per_rule, true);
   if (!validation.ok()) {
     return validation;
   }
   const std::string hash = Sha256::hex(Sha256::digest(canonical_policy_text(record.document)));
   locks::UniqueLock guard(mutex_);
+  if (initial_only_ && !record.stamp.generation.is_zero()) {
+    initial_only_ = false;
+    const PolicyStamp& initial = generations_.back().stamp;
+    if (initial.generation != record.stamp.generation || initial.content_hash != hash) {
+      PolicyGenerationRecord first = record;
+      first.stamp.content_hash = hash;
+      generations_.back() = std::move(first);
+      return Status::success();
+    }
+  }
   for (const PolicyGenerationRecord& existing : generations_) {
     if (existing.stamp.generation == record.stamp.generation) {
       if (existing.stamp.content_hash == hash) {

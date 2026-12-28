@@ -35,6 +35,13 @@ Status validate_capability(const CapabilityDeclaration& declaration, const Metri
   if (declaration.revision.is_zero()) {
     return Status::error(StatusCode::Invalid, "capability revision must be at least 1");
   }
+  // A value outside its enumeration could be stored but never be read back.
+  if (declaration.transport >= TransportKind::Count) {
+    return Status::error(StatusCode::Invalid, "transport kind is out of range");
+  }
+  if (declaration.evidence_class >= EvidenceClass::Count) {
+    return Status::error(StatusCode::Invalid, "evidence class is out of range");
+  }
   if (declaration.metrics.size() > max_metrics) {
     return Status::error(StatusCode::LimitExceeded,
                          "capability declaration exceeds the metric limit of " +
@@ -73,6 +80,12 @@ Status validate_capability(const CapabilityDeclaration& declaration, const Metri
                            "declared unit " + std::string(to_string(capability.unit)) +
                                " conflicts with the catalog unit " +
                                std::string(to_string(descriptor->unit)) + " for " +
+                               render_metric_id(capability.metric));
+    }
+    if (capability.semantics > SampleSemantics::Counter ||
+        capability.counter_width > CounterWidth::Bits64) {
+      return Status::error(StatusCode::Invalid,
+                           "sample semantics or counter width is out of range: " +
                                render_metric_id(capability.metric));
     }
     if (capability.semantics == SampleSemantics::Counter) {

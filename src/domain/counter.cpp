@@ -21,36 +21,30 @@
 namespace lqf {
 namespace {
 
-// Threshold used by wrap inference, expressed as an absolute reading boundary.
-// Computed in long double so a fraction of the full 64-bit modulus cannot
-// overflow or underflow before it is clamped back into the reading domain.
-u64 boundary(u64 modulus, double fraction, bool ceiling) {
-  const long double scaled = static_cast<long double>(modulus) * static_cast<long double>(fraction);
-  if (scaled <= 0.0L) {
-    return 0;
-  }
-  const long double maximum = static_cast<long double>(std::numeric_limits<u64>::max());
-  if (ceiling) {
-    if (scaled >= maximum) {
-      return std::numeric_limits<u64>::max();
-    }
-    return static_cast<u64>(scaled);
-  }
-  if (scaled >= maximum) {
-    return std::numeric_limits<u64>::max();
-  }
-  return static_cast<u64>(scaled);
+// Wrap boundaries, expressed as exact comparisons against a fraction of the
+// modulus. A fraction of 2^32 or 2^64 is exact in a double, so the bound is
+// rounded towards the side that keeps the documented comparison true: a reading
+// below the ceiling fraction never counts as being at it.
+double scaled_modulus(CounterWidth width, double fraction) {
+  return std::ldexp(fraction, width == CounterWidth::Bits32 ? 32 : 64);
 }
 
-// The modulus as an unsigned value that wraps correctly in 64-bit arithmetic:
-// a 64-bit counter wraps at 2^64, which is exactly what unsigned overflow does.
-u64 modulus_value(CounterWidth width) {
-  switch (width) {
-    case CounterWidth::Bits32: return 1ULL << 32U;
-    case CounterWidth::Bits64: return 0ULL;  // represents 2^64 through wrapping arithmetic
-    case CounterWidth::Unspecified: return 0ULL;
+constexpr double kTwoTo64 = 18446744073709551616.0;
+
+bool at_or_above_ceiling(u64 value, CounterWidth width, double fraction) {
+  const double bound = std::ceil(scaled_modulus(width, fraction));
+  if (!(bound < kTwoTo64)) {
+    return false;
   }
-  return 0ULL;
+  return bound <= 0.0 || value >= static_cast<u64>(bound);
+}
+
+bool at_or_below_floor(u64 value, CounterWidth width, double fraction) {
+  const double bound = std::floor(scaled_modulus(width, fraction));
+  if (!(bound >= 0.0)) {
+    return false;
+  }
+  return bound >= kTwoTo64 || value <= static_cast<u64>(bound);
 }
 
 struct DecreaseDecision {
@@ -64,13 +58,8 @@ DecreaseDecision classify_decrease(u64 previous, u64 current, CounterWidth width
   if (!config.wrap_inference || width == CounterWidth::Unspecified) {
     return decision;
   }
-  const u64 modulus = modulus_value(width);
-  const u64 effective_modulus = (width == CounterWidth::Bits64)
-                                    ? std::numeric_limits<u64>::max()
-                                    : modulus;
-  const u64 ceiling = boundary(effective_modulus, config.wrap_ceiling_fraction, true);
-  const u64 floor_bound = boundary(effective_modulus, config.wrap_floor_fraction, false);
-  if (previous < ceiling || current > floor_bound) {
+  if (!at_or_above_ceiling(previous, width, config.wrap_ceiling_fraction) ||
+      !at_or_below_floor(current, width, config.wrap_floor_fraction)) {
     return decision;
   }
   // Modular difference. A 32-bit counter wraps at 2^32, so the span is
@@ -144,10 +133,13 @@ CounterStep CounterContinuity::observe(const CounterObservation& reading,
   CounterStep step;
   samples_ += 1;
 
-  const auto rebaseline = [this, &reading]() {
+  const CounterWidth width =
+      reading.width == CounterWidth::Unspecified ? config.declared_width : reading.width;
+
+  const auto rebaseline = [this, &reading, width]() {
     has_baseline_ = true;
     last_value_ = reading.value;
-    last_width_ = reading.width;
+    last_width_ = width;
     last_reset_declared_ = reading.reset_declared;
     last_observed_nanos_ = reading.observed_nanos;
     last_received_steady_nanos_ = reading.received_steady_nanos;
@@ -156,6 +148,36 @@ CounterStep CounterContinuity::observe(const CounterObservation& reading,
     link_generation_ = reading.link_generation;
     identity_bound_ = true;
   };
+
+  // The two refusals come first: a late reading must not disturb the baseline,
+  // whatever else it carries, and a value that does not fit the declared width
+  // must never become one.
+  const bool same_stream = identity_bound_ && reading.incarnation == incarnation_ &&
+                           reading.link_generation == link_generation_;
+  if (has_baseline_ && same_stream && reading.sequence.value() < last_sequence_.value()) {
+    sequence_regressions_ += 1;
+    // The stored baseline is newer than this reading: refuse the step without
+    // disturbing the baseline, so a late sample can never rewind continuity.
+    last_event_ = CounterEvent::SequenceRegressed;
+    last_delta_.reset();
+    rate_admissible_ = false;
+    step.event = last_event_;
+    step.reason = reason_for(last_event_);
+    step.continuity_intact = true;
+    return step;
+  }
+
+  if (!counter_value_in_range(reading.value, width)) {
+    out_of_range_ += 1;
+    has_baseline_ = false;
+    last_delta_.reset();
+    rate_admissible_ = false;
+    last_event_ = CounterEvent::OutOfRange;
+    step.event = last_event_;
+    step.reason = reason_for(last_event_);
+    step.continuity_intact = false;
+    return step;
+  }
 
   if (identity_bound_) {
     if (reading.incarnation != incarnation_) {
@@ -182,35 +204,10 @@ CounterStep CounterContinuity::observe(const CounterObservation& reading,
     }
   }
 
-  if (!counter_value_in_range(reading.value, reading.width)) {
-    out_of_range_ += 1;
-    has_baseline_ = false;
-    last_delta_.reset();
-    rate_admissible_ = false;
-    last_event_ = CounterEvent::OutOfRange;
-    step.event = last_event_;
-    step.reason = reason_for(last_event_);
-    step.continuity_intact = false;
-    return step;
-  }
-
-  if (has_baseline_ && reading.width != last_width_) {
+  if (has_baseline_ && width != last_width_) {
     width_changes_ += 1;
     rebaseline();
     last_event_ = CounterEvent::WidthChanged;
-    last_delta_.reset();
-    rate_admissible_ = false;
-    step.event = last_event_;
-    step.reason = reason_for(last_event_);
-    step.continuity_intact = true;
-    return step;
-  }
-
-  if (has_baseline_ && reading.sequence.value() < last_sequence_.value()) {
-    sequence_regressions_ += 1;
-    // The stored baseline is newer than this reading: refuse the step without
-    // disturbing the baseline, so a late sample can never rewind continuity.
-    last_event_ = CounterEvent::SequenceRegressed;
     last_delta_.reset();
     rate_admissible_ = false;
     step.event = last_event_;
@@ -242,19 +239,18 @@ CounterStep CounterContinuity::observe(const CounterObservation& reading,
     return step;
   }
 
-  if (has_baseline_ && reading.sequence.value() > last_sequence_.value() + 1U) {
-    missing_samples_ += (reading.sequence.value() - last_sequence_.value() - 1U);
+  const u64 sequence_step = reading.sequence.value() - last_sequence_.value();
+  if (sequence_step > 1U) {
+    missing_samples_ += sequence_step - 1U;
   }
 
+  // A source clock that moved backwards leaves the interval at zero. The delta
+  // itself is still exactly two readings apart in value, but the interval is
+  // not usable: report it as a gap rather than inventing a duration.
   i64 elapsed = 0;
-  if (!checked_sub_i64(reading.observed_nanos, last_observed_nanos_, elapsed)) {
+  if (reading.observed_nanos > last_observed_nanos_ &&
+      !checked_sub_i64(reading.observed_nanos, last_observed_nanos_, elapsed)) {
     elapsed = std::numeric_limits<i64>::max();
-  }
-  if (elapsed < 0) {
-    // The source clock moved backwards. The delta itself is still exactly two
-    // readings apart in value, but the interval is not usable: report it as a
-    // gap rather than inventing a duration.
-    elapsed = 0;
   }
   const bool spans_gap = elapsed > config.max_gap_nanos || elapsed <= 0;
 
@@ -268,7 +264,7 @@ CounterStep CounterContinuity::observe(const CounterObservation& reading,
     advances_ += 1;
     last_event_ = CounterEvent::Advance;
   } else {
-    const DecreaseDecision decision = classify_decrease(last_value_, reading.value, reading.width, config);
+    const DecreaseDecision decision = classify_decrease(last_value_, reading.value, width, config);
     if (!decision.wrap_proven) {
       unproven_decreases_ += 1;
       rebaseline();

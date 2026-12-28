@@ -49,7 +49,7 @@ Outcome<FabricClient> connect_client(u16 port) {
   if (!handshake.ok()) {
     return handshake;
   }
-  return std::move(client);
+  return client;
 }
 
 CommandSpec shutdown_spec() {

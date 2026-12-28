@@ -13,6 +13,7 @@
 
 #include "lqf/persist/codec.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace lqf {
@@ -54,16 +55,24 @@ void Writer::raw(const void* data, std::size_t size) {
   buffer_.append(static_cast<const char*>(data), size);
 }
 
-void Writer::put_u16(u16 value) { append_le(buffer_, value, 2); }
-void Writer::put_u32(u32 value) { append_le(buffer_, value, 4); }
-void Writer::put_u64(u64 value) { append_le(buffer_, value, 8); }
-void Writer::put_i64(i64 value) { append_le(buffer_, static_cast<u64>(value), 8); }
+// Numbers count against the byte limit like everything else, and nothing is
+// appended behind a failure.
+void Writer::put_le(u64 value, std::size_t bytes) {
+  std::string encoded;
+  append_le(encoded, value, bytes);
+  raw(encoded.data(), encoded.size());
+}
+
+void Writer::put_u16(u16 value) { put_le(value, 2); }
+void Writer::put_u32(u32 value) { put_le(value, 4); }
+void Writer::put_u64(u64 value) { put_le(value, 8); }
+void Writer::put_i64(i64 value) { put_le(static_cast<u64>(value), 8); }
 
 void Writer::put_f64(double value) {
   u64 bits = 0;
   static_assert(sizeof(bits) == sizeof(value), "double must be 64 bits");
   std::memcpy(&bits, &value, sizeof(bits));
-  append_le(buffer_, bits, 8);
+  put_le(bits, 8);
 }
 
 void Writer::put_bytes(std::string_view value) {
@@ -71,7 +80,7 @@ void Writer::put_bytes(std::string_view value) {
     return;
   }
   if (value.size() > limits_.max_total_bytes ||
-      value.size() > static_cast<std::size_t>(0xFFFFFFFFULL)) {
+      value.size() > std::size_t{0xFFFFFFFFU}) {
     fail(StatusCode::LimitExceeded, "byte string length does not fit the wire format");
     return;
   }
@@ -116,7 +125,7 @@ bool Reader::raw(void* out, std::size_t size) {
 
 bool Reader::get_u16(u16& out) {
   u64 value = 0;
-  if (!read_le(data_, offset_, 2, value)) {
+  if (!status_.ok() || !read_le(data_, offset_, 2, value)) {
     if (status_.ok()) {
       status_ = Status::error(StatusCode::Protocol, "message ended before the field was complete");
     }
@@ -129,7 +138,7 @@ bool Reader::get_u16(u16& out) {
 
 bool Reader::get_u32(u32& out) {
   u64 value = 0;
-  if (!read_le(data_, offset_, 4, value)) {
+  if (!status_.ok() || !read_le(data_, offset_, 4, value)) {
     if (status_.ok()) {
       status_ = Status::error(StatusCode::Protocol, "message ended before the field was complete");
     }
@@ -141,7 +150,7 @@ bool Reader::get_u32(u32& out) {
 }
 
 bool Reader::get_u64(u64& out) {
-  if (!read_le(data_, offset_, 8, out)) {
+  if (!status_.ok() || !read_le(data_, offset_, 8, out)) {
     if (status_.ok()) {
       status_ = Status::error(StatusCode::Protocol, "message ended before the field was complete");
     }
@@ -209,12 +218,12 @@ CodecLimits codec_limits_for(const FabricLimits& limits) {
   // Identity strings are validated against limits.max_string_bytes before they
   // are stored; the codec bound also carries rendered text and provenance.
   codec.max_string_bytes = limits.max_string_bytes > 4096 ? limits.max_string_bytes : 4096;
-  codec.max_items = limits.max_evidence_batch > limits.max_metrics_per_query
-                        ? limits.max_evidence_batch
-                        : limits.max_metrics_per_query;
-  if (codec.max_items < limits.max_global_history) {
-    codec.max_items = limits.max_global_history;
-  }
+  // Every list the limits allow has to fit: what cannot be encoded can neither
+  // be journaled nor answered.
+  codec.max_items = std::max({limits.max_evidence_batch, limits.max_metrics_per_query,
+                              limits.max_global_history, limits.max_policy_rules,
+                              limits.max_bands_per_rule, limits.max_metrics_per_capability,
+                              limits.max_dedup_window});
   codec.max_total_bytes = 8U << 20U;
   return codec;
 }

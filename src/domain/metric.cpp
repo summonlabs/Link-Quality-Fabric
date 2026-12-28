@@ -239,7 +239,10 @@ Status MetricCatalog::register_descriptor(MetricDescriptor descriptor) {
   (void)expected;
   for (const MetricDescriptor& existing : descriptors_) {
     if (existing.id == descriptor.id) {
-      if (existing.unit == descriptor.unit && existing.semantics == descriptor.semantics) {
+      if (existing.unit == descriptor.unit && existing.semantics == descriptor.semantics &&
+          existing.basis == descriptor.basis &&
+          existing.counter_width == descriptor.counter_width &&
+          existing.supports_lanes == descriptor.supports_lanes) {
         return Status::error(StatusCode::Duplicate,
                              "metric descriptor already registered: " + render_metric_id(descriptor.id));
       }

@@ -353,7 +353,7 @@ LQF_TEST(multiprocess, concurrent_clients_observe_consistent_state) {
   LQF_CHECK_EQ(inspection.value().links_inspected, u64{1});
   Outcome<FabricStats> stats = observer.value().stats();
   LQF_CHECK(stats.ok());
-  LQF_CHECK_EQ(stats.value().observations_accepted, static_cast<u64>(kClients * kPerClient));
+  LQF_CHECK_EQ(stats.value().observations_accepted, u64{kClients * kPerClient});
   LQF_CHECK(observer.value().shutdown(kToken).ok());
   observer.value().close();
   LQF_CHECK_EQ(restarted.value().process.wait(), 0);

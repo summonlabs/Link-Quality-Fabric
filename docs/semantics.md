@@ -25,6 +25,10 @@ document with a gap, an overlap or a NaN bound is refused, so every finite value
 classifies exactly once. Band bounds are half-open: the lower bound is included,
 the upper bound is excluded.
 
+A band classifies as `healthy`, `marginal`, `degraded` or `severe`. The other
+states describe the evidence, not a value, so a new document that uses one of
+them as a band state is refused.
+
 ## Counter continuity
 
 Continuity is tracked per link generation, metric, lane and source incarnation.
@@ -57,7 +61,8 @@ assessment is `incomplete`.
 Freshness is computed at query time. Evidence is fresh when it was received by
 this running process incarnation and its age on the monotonic clock is within
 the validity window for that metric (the rule, then the declared capability,
-then the policy default, in that order).
+then the policy default, in that order). A gauge reading that declares a shorter
+window of its own expires with that window; a longer one changes nothing.
 
 Recovered evidence is never fresh, whatever the wall clock says, because the
 receive stamp carries the process incarnation that received it. A counter rate
@@ -74,12 +79,17 @@ metric conflict tolerance: when they do not, the state is `conflicting`, every
 claimant provenance is preserved and no representative value is produced. A zero
 tolerance requires exact agreement; it never means "ignore".
 
+A restarted source is one source. Once its new incarnation has a reading for a
+metric and lane, readings of earlier incarnations are listed but decide nothing,
+and the reason `fenced-incarnation` is recorded.
+
 ## Completeness
 
 `incomplete` covers evidence that cannot support a conclusion: a counter with a
 baseline but no derivable step, broken continuity, an interval too short to
 divide by, or a declared lane with no fresh evidence (the aggregate then reports
-the missing lanes and cannot be better than incomplete).
+the missing lanes and cannot be better than incomplete). A metric none of whose
+lanes has ever been measured has no evidence at all and stays `unknown`.
 
 ## Confidence
 

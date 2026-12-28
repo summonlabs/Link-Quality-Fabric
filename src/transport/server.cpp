@@ -13,22 +13,27 @@
 
 #include "lqf/transport/server.hpp"
 
-#include <algorithm>
 #include <chrono>
-#include <cstdio>
 
 #include "lqf/core/text.hpp"
 #include "lqf/persist/codec.hpp"
 #include "lqf/version.hpp"
 
-#if defined(_WIN32)
-#include <winsock2.h>
-#else
-#include <sys/socket.h>
-#endif
-
 namespace lqf {
 namespace {
+
+// How long the end of a refused connection may take, and how many refused
+// sockets stay open so that their peers can read the reason.
+constexpr std::chrono::milliseconds kFinishLimit{2000};
+constexpr std::size_t kRefusedSocketsKept = 64;
+
+// The server whose connection this thread serves.
+thread_local const FabricServer* t_serving = nullptr;
+
+Status require_empty_body(const std::string& body) {
+  return body.empty() ? Status::success()
+                      : Status::error(StatusCode::Protocol, "request has trailing bytes");
+}
 
 template <class T>
 Status decode_request(const std::string& body, T& value, const CodecLimits& limits) {
@@ -70,17 +75,28 @@ Status FabricServer::start() {
   if (fabric_ == nullptr) {
     return Status::error(StatusCode::Invalid, "a fabric instance is required");
   }
-  if (running_.load()) {
-    return Status::error(StatusCode::Busy, "the server is already running");
-  }
   if (config_.max_connections == 0) {
     return Status::error(StatusCode::Invalid, "max_connections must be at least one");
   }
+  if (config_.bind_address != "127.0.0.1" && config_.bind_address != "localhost") {
+    return Status::error(StatusCode::Unsupported,
+                         "the transport binds 127.0.0.1 only, not " + config_.bind_address);
+  }
+  const std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  // A server that a peer has shut down still owns its threads until stop().
+  if (running_.load() || accept_thread_.joinable()) {
+    return Status::error(StatusCode::Busy, "the server is already running");
+  }
+  stop_requested_.store(false);
   Outcome<WakeupPair> wake = WakeupPair::create();
   if (!wake.ok()) {
     return wake.status();
   }
-  wake_ = std::move(wake.value());
+  {
+    const std::lock_guard<std::mutex> wake_guard(wake_mutex_);
+    wake_ = std::move(wake.value());
+    wake_sent_ = false;
+  }
 
   Outcome<Socket> listener = Socket::listen_loopback(config_.port, 64, port_);
   if (!listener.ok()) {
@@ -93,7 +109,6 @@ Status FabricServer::start() {
     stats_.running = true;
     stats_.stop_requested = false;
   }
-  stop_requested_.store(false);
   running_.store(true);
   accept_thread_ = std::thread([this]() { accept_loop(); });
   return Status::success();
@@ -132,6 +147,9 @@ void FabricServer::note_request_refused() {
 }
 
 void FabricServer::accept_loop() {
+  // Connections refused for capacity. Their greeting arrives after the refusal,
+  // and closing over it would reset the connection before the peer has read why.
+  std::vector<Socket> refused;
   for (;;) {
     if (stop_requested_.load()) {
       break;
@@ -159,21 +177,33 @@ void FabricServer::accept_loop() {
       Outcome<Socket> rejected = listener_.accept();
       note_connection_rejected();
       if (rejected.ok()) {
-        const Status sent = send_status(rejected.value(),
+        const Status sent = send_status(rejected.value(), nullptr,
                                         Status::error(StatusCode::Busy,
                                                       "connection capacity reached; the request "
                                                       "was refused"));
         (void)sent;
+        rejected.value().shutdown_send();
+        if (refused.size() >= kRefusedSocketsKept) {
+          refused.erase(refused.begin());
+        }
+        refused.push_back(std::move(rejected.value()));
       }
       continue;
     }
     Outcome<Socket> accepted = listener_.accept();
     if (!accepted.ok()) {
+      // Out of descriptors the listener stays readable. Without a pause this
+      // loop would spin; the wakeup channel still ends the pause.
+      const Status paused = Socket::wait_readable_for(lqf_invalid_socket, wake_.read_socket(), 20,
+                                                      listener_ready, wake_ready);
+      (void)paused;
       continue;
     }
     Outcome<WakeupPair> channel = WakeupPair::create();
-    if (!channel.ok()) {
-      const Status sent = send_status(accepted.value(), channel.status());
+    const Status prepared =
+        channel.ok() ? accepted.value().set_nonblocking() : channel.status();
+    if (!prepared.ok()) {
+      const Status sent = send_status(accepted.value(), nullptr, prepared);
       (void)sent;
       continue;
     }
@@ -198,7 +228,13 @@ void FabricServer::accept_loop() {
     locks::UniqueLock guard(stats_mutex_);
     stats_.running = false;
   }
-  running_.store(false);
+  {
+    // Also when the loop ended without a request: wait() must not wait for a
+    // server that accepts nobody any more.
+    const std::lock_guard<std::mutex> wait_guard(wait_mutex_);
+    running_.store(false);
+  }
+  wait_cv_.notify_all();
 }
 
 void FabricServer::reap_finished_locked() {
@@ -214,7 +250,67 @@ void FabricServer::reap_finished_locked() {
   }
 }
 
-Status FabricServer::send_frame(const Socket& socket, MessageType type, std::string body) {
+Status FabricServer::send_interruptible(const Socket& socket, WakeupPair& wake,
+                                        std::string_view data) {
+  while (!data.empty()) {
+    std::size_t sent = 0;
+    const Status status = socket.send_available(data, sent);
+    if (!status.ok()) {
+      return status;
+    }
+    data.remove_prefix(sent);
+    if (data.empty()) {
+      break;
+    }
+    if (stop_requested_.load()) {
+      return Status::error(StatusCode::Cancelled, "the server is stopping");
+    }
+    bool socket_ready = false;
+    bool wake_ready = false;
+    const Status waited =
+        Socket::wait_writable(socket.native(), wake.read_socket(), socket_ready, wake_ready);
+    if (!waited.ok()) {
+      return waited;
+    }
+    if (wake_ready) {
+      const Status drained = wake.drain();
+      (void)drained;
+    }
+  }
+  return Status::success();
+}
+
+void FabricServer::finish_connection(Socket& socket, WakeupPair& wake) {
+  socket.shutdown_send();
+  const auto end = std::chrono::steady_clock::now() + kFinishLimit;
+  char discarded[4096];
+  while (!stop_requested_.load()) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0) {
+      return;
+    }
+    bool socket_ready = false;
+    bool wake_ready = false;
+    const Status waited =
+        Socket::wait_readable_for(socket.native(), wake.read_socket(), static_cast<int>(left),
+                                  socket_ready, wake_ready);
+    if (!waited.ok()) {
+      return;
+    }
+    if (wake_ready) {
+      const Status drained = wake.drain();
+      (void)drained;
+    }
+    if (socket_ready && !socket.recv_some(discarded, sizeof(discarded)).ok()) {
+      return;
+    }
+  }
+}
+
+Status FabricServer::send_frame(const Socket& socket, WakeupPair* wake, MessageType type,
+                                std::string body) {
   Frame frame;
   frame.type = type;
   frame.body = std::move(body);
@@ -223,14 +319,15 @@ Status FabricServer::send_frame(const Socket& socket, MessageType type, std::str
   if (!status.ok()) {
     return status;
   }
-  const Status sent = socket.send_all(encoded);
+  const Status sent = wake == nullptr ? socket.send_all(encoded)
+                                      : send_interruptible(socket, *wake, encoded);
   if (sent.ok()) {
     note_frames_out(encoded.size());
   }
   return sent;
 }
 
-Status FabricServer::send_status(const Socket& socket, const Status& status) {
+Status FabricServer::send_status(const Socket& socket, WakeupPair* wake, const Status& status) {
   ErrorReply reply;
   reply.code = status.code();
   reply.message = status.message();
@@ -240,12 +337,13 @@ Status FabricServer::send_status(const Socket& socket, const Status& status) {
     return encoded;
   }
   note_request_refused();
-  return send_frame(socket, MessageType::Error, std::move(body));
+  return send_frame(socket, wake, MessageType::Error, std::move(body));
 }
 
-Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after) {
+Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after, bool& close_after) {
   const CodecLimits limits = config_.codec;
   stop_after = false;
+  close_after = false;
   Frame reply;
   switch (request.type) {
     case MessageType::Hello: {
@@ -261,6 +359,8 @@ Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after) {
       if (hello.protocol_version != LQF_WIRE_PROTOCOL_VERSION) {
         welcome.accepted = 0;
         welcome.detail = "protocol version mismatch";
+        // Frames of another version must not be read as frames of this one.
+        close_after = true;
       }
       reply.type = MessageType::Welcome;
       const Status encoded = encode_reply(welcome, reply.body, limits);
@@ -374,7 +474,8 @@ Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after) {
         return explanation.status();
       }
       reply.type = MessageType::ExplanationReply;
-      const Status encoded = encode_reply(explanation.value(), reply.body, limits);
+      const Status encoded = encode_reply(explanation.value(), reply.body,
+                                          rendered_text_limits(limits, config_.frames));
       if (!encoded.ok()) {
         return encoded;
       }
@@ -398,6 +499,10 @@ Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after) {
       return reply;
     }
     case MessageType::Stats: {
+      const Status decoded = require_empty_body(request.body);
+      if (!decoded.ok()) {
+        return decoded;
+      }
       FabricStats fabric_stats = fabric_->stats();
       reply.type = MessageType::StatsReply;
       const Status encoded = encode_reply(fabric_stats, reply.body, limits);
@@ -407,6 +512,10 @@ Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after) {
       return reply;
     }
     case MessageType::Flush: {
+      const Status decoded = require_empty_body(request.body);
+      if (!decoded.ok()) {
+        return decoded;
+      }
       const Status flushed = fabric_->flush();
       if (!flushed.ok()) {
         // A runtime without persistence cannot report a successful flush: the
@@ -425,6 +534,10 @@ Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after) {
       return reply;
     }
     case MessageType::Compact: {
+      const Status decoded = require_empty_body(request.body);
+      if (!decoded.ok()) {
+        return decoded;
+      }
       const Status compacted = fabric_->compact();
       if (!compacted.ok()) {
         return compacted;
@@ -490,20 +603,13 @@ Outcome<Frame> FabricServer::dispatch(const Frame& request, bool& stop_after) {
       if (!decoded.ok()) {
         return decoded;
       }
-      ShutdownAck ack;
       if (config_.shutdown_token.empty()) {
-        ack.accepted = 0;
-        ack.detail = "shutdown is not armed on this runtime";
-        reply.type = MessageType::ShutdownAck;
-        const Status encoded = encode_reply(ack, reply.body, limits);
-        if (!encoded.ok()) {
-          return encoded;
-        }
-        return reply;
+        return Status::error(StatusCode::Refused, "shutdown is not armed on this runtime");
       }
       if (shutdown.token != config_.shutdown_token) {
         return Status::error(StatusCode::Refused, "shutdown token does not match");
       }
+      ShutdownAck ack;
       ack.accepted = 1;
       ack.detail = "shutdown accepted";
       reply.type = MessageType::ShutdownAck;
@@ -548,9 +654,6 @@ Status FabricServer::read_exact_interruptible(const Socket& socket, WakeupPair& 
     if (!chunk.ok()) {
       return chunk.status();
     }
-    if (chunk.value() == 0) {
-      return Status::error(StatusCode::Cancelled, "peer closed the connection");
-    }
     received += chunk.value();
   }
   return Status::success();
@@ -559,6 +662,7 @@ Status FabricServer::read_exact_interruptible(const Socket& socket, WakeupPair& 
 void FabricServer::connection_loop(Socket socket, std::shared_ptr<WakeupPair> wake,
                                    std::shared_ptr<std::atomic<bool>> done) {
   WakeupPair& channel = *wake;
+  t_serving = this;
   for (;;) {
     if (stop_requested_.load()) {
       break;
@@ -575,8 +679,10 @@ void FabricServer::connection_loop(Socket socket, std::shared_ptr<WakeupPair> wa
         decode_frame_header(header, config_.frames, payload_length, payload_crc);
     if (!decoded_header.ok()) {
       note_protocol_error();
-      const Status sent = send_status(socket, decoded_header);
-      (void)sent;
+      const Status sent = send_status(socket, &channel, decoded_header);
+      if (sent.ok()) {
+        finish_connection(socket, channel);
+      }
       break;
     }
     std::string payload(payload_length, '\0');
@@ -590,27 +696,36 @@ void FabricServer::connection_loop(Socket socket, std::shared_ptr<WakeupPair> wa
     const Status decoded_payload = decode_frame_payload(payload, payload_crc, request);
     if (!decoded_payload.ok()) {
       note_protocol_error();
-      const Status sent = send_status(socket, decoded_payload);
-      (void)sent;
+      const Status sent = send_status(socket, &channel, decoded_payload);
+      if (sent.ok()) {
+        finish_connection(socket, channel);
+      }
       break;
     }
 
     bool stop_after = false;
-    Outcome<Frame> reply = dispatch(request, stop_after);
-    if (!reply.ok()) {
-      const Status sent = send_status(socket, reply.status());
-      if (!sent.ok()) {
-        break;
-      }
-    } else {
-      const Status sent = send_frame(socket, reply.value().type, std::move(reply.value().body));
-      if (!sent.ok()) {
-        break;
-      }
+    bool close_after = false;
+    Outcome<Frame> reply = dispatch(request, stop_after, close_after);
+    Status sent = reply.ok() ? send_frame(socket, &channel, reply.value().type,
+                                          std::move(reply.value().body))
+                             : send_status(socket, &channel, reply.status());
+    if (sent.code() == StatusCode::LimitExceeded) {
+      // The answer does not fit into one frame and nothing of it was sent. The
+      // peer hears that instead of a connection that just ends.
+      sent = send_status(socket, &channel, sent);
     }
     if (stop_after) {
+      // The token was accepted. A peer that did not wait for the answer does not
+      // take that back.
       const Status stopped = request_stop();
       (void)stopped;
+      break;
+    }
+    if (!sent.ok()) {
+      break;
+    }
+    if (close_after) {
+      finish_connection(socket, channel);
       break;
     }
   }
@@ -634,40 +749,43 @@ Status FabricServer::request_stop() {
     stats_.stop_requested = true;
   }
   wait_cv_.notify_all();
-  if (wake_.read_socket() != lqf_invalid_socket) {
+  const std::lock_guard<std::mutex> wake_guard(wake_mutex_);
+  if (!wake_sent_ && wake_.read_socket() != lqf_invalid_socket) {
     const Status woken = wake_.wake();
     if (!woken.ok()) {
       return woken;
     }
+    wake_sent_ = true;
   }
   return Status::success();
 }
 
 void FabricServer::wait() {
   std::unique_lock<std::mutex> lock(wait_mutex_);
-  wait_cv_.wait(lock, [this]() { return stop_requested_.load(); });
+  wait_cv_.wait(lock, [this]() { return stop_requested_.load() || !running_.load(); });
 }
 
 Status FabricServer::stop() {
+  if (t_serving == this) {
+    // Stopping the server from inside one of its own connection handlers would
+    // be a self join. It is refused before anything has changed: the server
+    // keeps serving and its owner can still stop it.
+    return Status::error(StatusCode::Refused,
+                         "the server must be stopped from the owning thread, not from a "
+                         "connection handler");
+  }
+  // A second caller returns when the first one has joined every thread.
+  const std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
   const bool was_running = running_.load() || accept_thread_.joinable();
   if (!was_running) {
     return Status::success();
   }
   const Status requested = request_stop();
-  if (accept_thread_.joinable() && accept_thread_.get_id() != std::this_thread::get_id()) {
+  if (accept_thread_.joinable()) {
     accept_thread_.join();
   }
   {
     locks::UniqueLock guard(connections_mutex_);
-    for (Connection& connection : connections_) {
-      if (connection.thread.get_id() == std::this_thread::get_id()) {
-        // Stopping the server from inside one of its own connection handlers
-        // would make the join below a self join. It is refused instead.
-        return Status::error(StatusCode::Refused,
-                             "the server must be stopped from the owning thread, not from a "
-                             "connection handler");
-      }
-    }
     for (Connection& connection : connections_) {
       // A real signal, not a deadline: the connection thread stops waiting,
       // re-checks the stop flag and closes its own socket. Issuing shutdown here
@@ -685,7 +803,10 @@ Status FabricServer::stop() {
     }
     connections_.clear();
   }
-  wake_.close();
+  {
+    const std::lock_guard<std::mutex> wake_guard(wake_mutex_);
+    wake_.close();
+  }
   listener_.close();
   {
     locks::UniqueLock guard(stats_mutex_);

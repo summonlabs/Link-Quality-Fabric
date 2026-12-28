@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -67,6 +68,7 @@ class LQF_API FabricServer {
 
   Status start();
   Status stop();
+  // Returns when a stop was requested or when the server does not run.
   void wait();
   Status request_stop();
 
@@ -92,9 +94,17 @@ class LQF_API FabricServer {
   // shutdown signal interrupts even a peer that stalls mid message.
   Status read_exact_interruptible(const Socket& socket, WakeupPair& wake, void* out,
                                   std::size_t size);
-  Outcome<Frame> dispatch(const Frame& request, bool& stop_after);
-  Status send_frame(const Socket& socket, MessageType type, std::string body);
-  Status send_status(const Socket& socket, const Status& status);
+  // Sends everything, waiting for room together with the wakeup channel, so a
+  // shutdown signal interrupts even a peer that never reads its answers.
+  Status send_interruptible(const Socket& socket, WakeupPair& wake, std::string_view data);
+  Outcome<Frame> dispatch(const Frame& request, bool& stop_after, bool& close_after);
+  // A null channel sends on a socket nobody has used yet, where the first small
+  // answer always fits.
+  Status send_frame(const Socket& socket, WakeupPair* wake, MessageType type, std::string body);
+  Status send_status(const Socket& socket, WakeupPair* wake, const Status& status);
+  // Ends the sending direction and reads what the peer still sends. Closing over
+  // unread bytes would reset the connection and destroy the last answer.
+  void finish_connection(Socket& socket, WakeupPair& wake);
   void reap_finished_locked();
 
   // Statistics helpers. Each one takes and releases the statistics lock, so no
@@ -112,6 +122,12 @@ class LQF_API FabricServer {
   Socket listener_{};
   WakeupPair wake_{};
   std::thread accept_thread_{};
+  // Serialises start and stop: two threads may stop one server.
+  std::mutex lifecycle_mutex_{};
+  // Guards the wakeup channel against a request_stop that meets a stop. One
+  // signal is enough, further ones would only fill the channel.
+  std::mutex wake_mutex_{};
+  bool wake_sent_{false};
   mutable locks::TrackedMutex connections_mutex_{"server_connections"};
   std::vector<Connection> connections_{};
   std::mutex wait_mutex_{};

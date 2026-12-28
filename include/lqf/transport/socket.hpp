@@ -24,7 +24,7 @@
 
 #if defined(_WIN32)
 using lqf_native_socket = std::uintptr_t;
-inline constexpr lqf_native_socket lqf_invalid_socket = static_cast<lqf_native_socket>(~0ULL);
+inline constexpr lqf_native_socket lqf_invalid_socket = ~static_cast<lqf_native_socket>(0);
 #else
 using lqf_native_socket = int;
 inline constexpr lqf_native_socket lqf_invalid_socket = -1;
@@ -62,9 +62,18 @@ class LQF_API Socket {
   // Reads exactly size bytes or fails. A peer that closes mid-message is a
   // protocol error, never a partial success.
   Status recv_exact(void* out, std::size_t size) const;
+  // Zero bytes means that a non-blocking socket has nothing to read right now. A
+  // closed connection is reported as a status.
   [[nodiscard]] Outcome<std::size_t> recv_some(void* out, std::size_t size) const;
 
+  // For a socket whose waits must stay interruptible: send_available hands over
+  // what the peer's window takes and returns instead of blocking.
+  Status set_nonblocking() const;
+  Status send_available(std::string_view data, std::size_t& sent) const;
+
   void shutdown_both() noexcept;
+  // Ends the sending direction only, so everything already sent still arrives.
+  void shutdown_send() noexcept;
   void close() noexcept;
 
   [[nodiscard]] u16 local_port() const;
@@ -74,6 +83,12 @@ class LQF_API Socket {
   // timeout: cancellation is a real signal, not a deadline.
   static Status wait_readable(lqf_native_socket socket, lqf_native_socket wake, bool& socket_ready,
                               bool& wake_ready);
+  // The same wait for room to send.
+  static Status wait_writable(lqf_native_socket socket, lqf_native_socket wake, bool& socket_ready,
+                              bool& wake_ready);
+  // The same wait with an upper bound. Neither flag is set when it expires.
+  static Status wait_readable_for(lqf_native_socket socket, lqf_native_socket wake,
+                                  int timeout_millis, bool& socket_ready, bool& wake_ready);
 
  private:
   lqf_native_socket handle_{lqf_invalid_socket};

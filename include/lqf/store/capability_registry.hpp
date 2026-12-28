@@ -35,6 +35,14 @@ class CapabilityRegistry {
   // duplicate; with different content it is an identity mismatch.
   Status declare(const CapabilityDeclaration& declaration, const MetricCatalog& catalog);
 
+  // What declare would answer, without changing anything.
+  [[nodiscard]] Status check(const CapabilityDeclaration& declaration,
+                             const MetricCatalog& catalog) const;
+
+  // Drops the declarations scoped to one link generation. Used when that
+  // generation is evicted by the retention bound.
+  std::size_t drop_link(const LinkIdentity& link);
+
   [[nodiscard]] std::vector<MetricCapabilityView> view_for_link(const LinkIdentity& link) const;
   [[nodiscard]] std::vector<DeclaredSource> sources_for(const LinkIdentity& link,
                                                         const MetricId& metric) const;
@@ -56,6 +64,7 @@ class CapabilityRegistry {
     friend auto operator<=>(const ScopedKey&, const ScopedKey&) = default;
   };
 
+  [[nodiscard]] static ScopedKey key_of(const CapabilityDeclaration& declaration);
   [[nodiscard]] bool scoped_to(const CapabilityDeclaration& declaration,
                                const LinkIdentity& link) const;
 

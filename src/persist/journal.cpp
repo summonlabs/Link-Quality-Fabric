@@ -13,6 +13,7 @@
 
 #include "lqf/persist/journal.hpp"
 
+#include <cerrno>
 #include <algorithm>
 #include <cstring>
 #include <string_view>
@@ -25,8 +26,10 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#include <share.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -66,13 +69,38 @@ u64 decode_u64(const unsigned char* in) {
 
 std::FILE* open_file(const std::string& path, const char* mode) {
 #if defined(_WIN32)
-  // fopen_s opens with sharing denied, which would make it impossible to verify
-  // or size a journal while the runtime holds it. Sharing is required here.
   return _fsopen(path.c_str(), mode, _SH_DENYNO);
 #else
   return std::fopen(path.c_str(), mode);
 #endif
 }
+
+// Opens a file for update and creates it only when it does not exist. A journal
+// that cannot be opened at the moment must never be replaced by an empty one.
+std::FILE* open_or_create(const std::string& path) {
+  errno = 0;
+  std::FILE* file = open_file(path, "r+b");
+  if (file == nullptr && errno == ENOENT) {
+    file = open_file(path, "w+bx");
+  }
+  return file;
+}
+
+#if !defined(_WIN32)
+// A rename is durable once the directory that holds the name is flushed.
+bool sync_directory_of(const std::string& path) {
+  const std::size_t slash = path.find_last_of('/');
+  const std::string directory =
+      slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash);
+  const int descriptor = ::open(directory.c_str(), O_RDONLY);
+  if (descriptor < 0) {
+    return false;
+  }
+  const bool synced = ::fsync(descriptor) == 0;
+  ::close(descriptor);
+  return synced;
+}
+#endif
 
 int seek_file(std::FILE* file, i64 offset, int origin) {
 #if defined(_WIN32)
@@ -225,7 +253,6 @@ Status decode_record_bundle(std::string_view body, std::vector<JournalRecord>& o
     return Status::error(StatusCode::LimitExceeded, "record bundle exceeds the record limit");
   }
   out.clear();
-  out.reserve(count);
   for (u32 index = 0; index < count; ++index) {
     JournalRecord record;
     u64 ordinal = 0;
@@ -260,7 +287,7 @@ Status decode_record_bundle(std::string_view body, std::vector<JournalRecord>& o
 
 JournalReader::~JournalReader() { close(); }
 
-Outcome<RecoveryReport> JournalReader::open(const std::string& path, const JournalConfig& config) {
+void JournalReader::begin(const std::string& path, const JournalConfig& config) {
   close();
   path_ = path;
   config_ = config;
@@ -269,7 +296,26 @@ Outcome<RecoveryReport> JournalReader::open(const std::string& path, const Journ
   have_ordinal_ = false;
   expected_ordinal_ = 0;
   reached_end_ = false;
+  read_only_ = false;
+}
 
+Outcome<RecoveryReport> JournalReader::open_for_inspection(const std::string& path,
+                                                          const JournalConfig& config) {
+  begin(path, config);
+  read_only_ = true;
+  errno = 0;
+  file_ = open_file(path, "rb");
+  if (file_ == nullptr) {
+    return errno == ENOENT
+               ? Status::error(StatusCode::NotFound, "there is no journal at " + path)
+               : Status::error(StatusCode::Io, "the journal could not be opened for reading");
+  }
+  report_.opened = true;
+  return read_header();
+}
+
+Outcome<RecoveryReport> JournalReader::open(const std::string& path, const JournalConfig& config) {
+  begin(path, config);
   const std::string temporary = path + ".tmp";
   if (file_exists(temporary)) {
     const Status removed = remove_file(temporary);
@@ -281,19 +327,29 @@ Outcome<RecoveryReport> JournalReader::open(const std::string& path, const Journ
     }
   }
 
-  const bool existed = file_exists(path);
-  file_ = open_file(path, existed ? "r+b" : "w+b");
+  file_ = open_or_create(path);
   if (file_ == nullptr) {
     return Status::error(StatusCode::Io, "journal file could not be opened for recovery");
   }
   report_.opened = true;
+  return read_header();
+}
+
+Outcome<RecoveryReport> JournalReader::read_header() {
 
   std::string header(kFileHeaderBytes, '\0');
-  std::size_t read = 0;
-  if (existed) {
-    read = std::fread(header.data(), 1, kFileHeaderBytes, file_);
+  const std::size_t read = std::fread(header.data(), 1, kFileHeaderBytes, file_);
+  if (std::ferror(file_) != 0) {
+    return Status::error(StatusCode::Io, "the journal header could not be read");
   }
-  if (!existed || read == 0) {
+  if (read == 0 && read_only_) {
+    // An empty file is initialised by the runtime, not by an inspection.
+    report_.header_valid = true;
+    report_.detail = "the journal is empty";
+    reached_end_ = true;
+    return report_;
+  }
+  if (read == 0) {
     // A zero length file is an uninitialised journal, not a corrupt one.
     (void)seek_file(file_, 0, SEEK_SET);
     const std::string fresh = build_file_header(0, 0);
@@ -312,7 +368,7 @@ Outcome<RecoveryReport> JournalReader::open(const std::string& path, const Journ
   if (read < kFileHeaderBytes) {
     report_.torn_tail = true;
     report_.detail = "journal header is truncated";
-    report_.bytes_discarded = static_cast<u64>(kFileHeaderBytes - read);
+    report_.bytes_discarded = kFileHeaderBytes - read;
     report_.first_bad_offset = 0;
     return Status::error(StatusCode::Corrupt, "journal header is truncated");
   }
@@ -328,6 +384,18 @@ Outcome<RecoveryReport> JournalReader::open(const std::string& path, const Journ
   return report_;
 }
 
+void JournalReader::stop_at_damage(const char* torn, const char* followed) {
+  report_.first_bad_offset = static_cast<u64>(last_good_offset_);
+  if (intact_record_follows(last_good_offset_ + 1)) {
+    report_.degraded = true;
+    report_.detail = followed;
+  } else {
+    report_.torn_tail = true;
+    report_.detail = torn;
+  }
+  reached_end_ = true;
+}
+
 Outcome<bool> JournalReader::next(JournalRecord& out) {
   if (file_ == nullptr) {
     return Status::error(StatusCode::Unavailable, "journal reader is not open");
@@ -335,17 +403,20 @@ Outcome<bool> JournalReader::next(JournalRecord& out) {
   if (reached_end_) {
     return false;
   }
+  unsigned char header[kRecordHeaderBytes];
+  const std::size_t got = std::fread(header, 1, kRecordHeaderBytes, file_);
+  if (std::ferror(file_) != 0) {
+    // Not a torn tail: what could not be read may be intact and must not be cut.
+    return Status::error(StatusCode::Io, "a journal record could not be read");
+  }
+  if (got == 0 && std::feof(file_) != 0) {
+    reached_end_ = true;
+    return false;
+  }
   if (report_.records_read >= config_.max_recovery_records ||
       report_.bytes_read >= config_.max_recovery_bytes) {
     report_.limit_reached = true;
     report_.detail = "recovery stopped at the configured record or byte limit";
-    reached_end_ = true;
-    return false;
-  }
-
-  unsigned char header[kRecordHeaderBytes];
-  const std::size_t got = std::fread(header, 1, kRecordHeaderBytes, file_);
-  if (got == 0 && std::feof(file_) != 0) {
     reached_end_ = true;
     return false;
   }
@@ -358,37 +429,29 @@ Outcome<bool> JournalReader::next(JournalRecord& out) {
   }
   const u32 payload_length = decode_u32(header);
   const u32 expected_crc = decode_u32(header + 4);
-  if (payload_length < kRecordPrefixBytes || payload_length > config_.max_record_bytes) {
-    report_.torn_tail = true;
-    report_.first_bad_offset = static_cast<u64>(last_good_offset_);
-    report_.detail = "a record length is outside the permitted range";
-    reached_end_ = true;
+  // Records written before the prefix counted against the limit may exceed it by
+  // the size of the prefix.
+  if (payload_length < kRecordPrefixBytes ||
+      payload_length > config_.max_record_bytes + kRecordPrefixBytes) {
+    stop_at_damage("a record length is outside the permitted range",
+                   "a record length is outside the permitted range and intact records follow it");
     return false;
   }
 
   std::string payload;
   payload.resize(payload_length);
   const std::size_t payload_read = std::fread(payload.data(), 1, payload_length, file_);
+  if (std::ferror(file_) != 0) {
+    return Status::error(StatusCode::Io, "a journal record could not be read");
+  }
   if (payload_read < payload_length) {
-    report_.torn_tail = true;
-    report_.first_bad_offset = static_cast<u64>(last_good_offset_);
-    report_.detail = "a record body is truncated at the end of the journal";
-    reached_end_ = true;
+    stop_at_damage("a record body is truncated at the end of the journal",
+                   "a record length reaches past the journal and intact records follow it");
     return false;
   }
   if (crc32c(payload) != expected_crc) {
-    report_.first_bad_offset = static_cast<u64>(last_good_offset_);
-    if (intact_record_follows(last_good_offset_ + static_cast<i64>(kRecordHeaderBytes))) {
-      // Intact records follow the damaged one: this is corruption inside the
-      // journal, not an interrupted append. Nothing is truncated and the runtime
-      // refuses to continue on a history it cannot verify.
-      report_.degraded = true;
-      report_.detail = "a record checksum does not match and intact records follow it";
-    } else {
-      report_.torn_tail = true;
-      report_.detail = "a record checksum does not match at the end of the journal";
-    }
-    reached_end_ = true;
+    stop_at_damage("a record checksum does not match at the end of the journal",
+                   "a record checksum does not match and intact records follow it");
     return false;
   }
 
@@ -442,14 +505,14 @@ bool JournalReader::intact_record_follows(i64 from_offset) {
   }
   std::string buffer;
   const std::size_t chunk = 1U << 16U;
-  char raw[1U << 16U];
+  std::vector<char> raw(chunk);
   std::size_t total = 0;
   while (total < config_.max_recovery_bytes) {
-    const std::size_t read = std::fread(raw, 1, chunk, file_);
+    const std::size_t read = std::fread(raw.data(), 1, chunk, file_);
     if (read == 0) {
       break;
     }
-    buffer.append(raw, read);
+    buffer.append(raw.data(), read);
     total += read;
   }
   if (buffer.size() < kRecordHeaderBytes) {
@@ -459,7 +522,7 @@ bool JournalReader::intact_record_follows(i64 from_offset) {
   for (std::size_t offset = 0; offset + kRecordHeaderBytes <= buffer.size(); ++offset) {
     const u32 length = decode_u32(bytes + offset);
     const u32 crc = decode_u32(bytes + offset + 4);
-    if (length < kRecordPrefixBytes || length > config_.max_record_bytes) {
+    if (length < kRecordPrefixBytes || length > config_.max_record_bytes + kRecordPrefixBytes) {
       continue;
     }
     if (offset + kRecordHeaderBytes + length > buffer.size()) {
@@ -475,6 +538,9 @@ bool JournalReader::intact_record_follows(i64 from_offset) {
 Status JournalReader::repair_torn_tail() {
   if (file_ == nullptr) {
     return Status::error(StatusCode::Unavailable, "journal reader is not open");
+  }
+  if (read_only_) {
+    return Status::error(StatusCode::Refused, "a journal opened for inspection is not repaired");
   }
   if (!report_.torn_tail) {
     return Status::error(StatusCode::Refused,
@@ -539,14 +605,34 @@ Status BackgroundJournal::open(FabricEpoch epoch, const ClockReading& now) {
       return removed;
     }
   }
-  const bool existed = file_exists(config_.path);
-  file_ = open_file(config_.path, existed ? "r+b" : "w+b");
+  file_ = open_or_create(config_.path);
   if (file_ == nullptr) {
     return Status::error(StatusCode::Io, "journal file could not be opened for append");
   }
-  (void)seek_file(file_, 0, SEEK_END);
-  const i64 position = tell_file(file_);
-  if (position <= 0) {
+  const i64 position = seek_file(file_, 0, SEEK_END) == 0 ? tell_file(file_) : i64{-1};
+  if (position < 0) {
+    std::fclose(file_);
+    file_ = nullptr;
+    return Status::error(StatusCode::Io, "the end of the journal could not be found");
+  }
+  header_epoch_ = epoch.value();
+  header_created_nanos_ = now.wall_nanos;
+  if (position > static_cast<i64>(kFileHeaderBytes)) {
+    std::string header(kFileHeaderBytes, '\0');
+    if (seek_file(file_, 0, SEEK_SET) == 0 &&
+        std::fread(header.data(), 1, kFileHeaderBytes, file_) == kFileHeaderBytes) {
+      header_epoch_ = decode_u64(reinterpret_cast<const unsigned char*>(header.data()) + 16);
+      header_created_nanos_ =
+          static_cast<i64>(decode_u64(reinterpret_cast<const unsigned char*>(header.data()) + 24));
+    }
+    if (seek_file(file_, 0, SEEK_END) != 0) {
+      std::fclose(file_);
+      file_ = nullptr;
+      return Status::error(StatusCode::Io, "the end of the journal could not be found");
+    }
+  } else {
+    // No record yet: recovery wrote at most a header that names no producer.
+    (void)seek_file(file_, 0, SEEK_SET);
     const std::string header = build_file_header(epoch.value(), now.wall_nanos);
     if (std::fwrite(header.data(), 1, header.size(), file_) != header.size()) {
       std::fclose(file_);
@@ -580,8 +666,8 @@ void BackgroundJournal::writer_loop() {
         return (!queue_.empty() && !writer_paused_) || stopping_ || failed_;
       });
       if (writer_paused_) {
-        lock.unlock();
-        queue_cv_.notify_all();
+        // A compaction holds the file, also while the journal is being stopped.
+        queue_cv_.wait(lock, [this]() { return !writer_paused_; });
         continue;
       }
       if (queue_.empty()) {
@@ -617,7 +703,8 @@ void BackgroundJournal::writer_loop() {
       } else {
         failed_ = true;
         failure_ = write_status;
-        stats_.records_dropped += queue_.size();
+        // The record that could not be written is lost as well.
+        stats_.records_dropped += queue_.size() + 1U;
         queue_.clear();
       }
       stats_.queue_depth = queue_.size();
@@ -646,7 +733,9 @@ Status BackgroundJournal::append(JournalRecordKind kind, IngestOrdinal ordinal, 
   if (!config_.enabled) {
     return Status::error(StatusCode::Refused, "the journal is disabled by configuration");
   }
-  if (body.size() > config_.max_record_bytes) {
+  // Ordinal and kind belong to the record: the reader counts them, and a record
+  // above its limit would end the next recovery.
+  if (body.size() + kRecordPrefixBytes > config_.max_record_bytes) {
     return Status::error(StatusCode::LimitExceeded, "journal record exceeds the record limit");
   }
   locks::SharedLock compaction(compaction_mutex_);
@@ -685,7 +774,13 @@ Status BackgroundJournal::flush() {
   }
   locks::SharedLock compaction(compaction_mutex_);
   std::unique_lock<std::mutex> lock(queue_mutex_);
-  idle_cv_.wait(lock, [this]() { return (queue_.empty() && !writing_) || failed_ || !open_; });
+  // Everything appended up to now, not an empty queue: with records arriving
+  // faster than they are written the queue never gets empty.
+  const u64 newest = last_enqueued_ordinal_;
+  idle_cv_.wait(lock, [this, newest]() {
+    return (queue_.empty() && !writing_) || (has_expected_ordinal_ && expected_ordinal_ > newest) ||
+           failed_ || !open_;
+  });
   if (!open_) {
     return Status::error(StatusCode::Unavailable, "the journal is not open");
   }
@@ -708,15 +803,18 @@ Status BackgroundJournal::compact(IngestOrdinal snapshot_ordinal, std::string sn
   if (!config_.enabled) {
     return Status::error(StatusCode::Refused, "the journal is disabled by configuration");
   }
-  if (snapshot_body.size() > config_.max_record_bytes) {
+  if (snapshot_body.size() + kRecordPrefixBytes > config_.max_record_bytes) {
     return Status::error(StatusCode::LimitExceeded,
                          "snapshot exceeds the journal record limit; compaction refused");
   }
   locks::UniqueLock compaction(compaction_mutex_);
   {
     std::unique_lock<std::mutex> lock(queue_mutex_);
-    idle_cv_.wait(lock, [this]() { return (queue_.empty() && !writing_) || failed_ || !open_; });
-    if (!open_) {
+    idle_cv_.wait(lock, [this]() {
+      return (queue_.empty() && !writing_) || failed_ || !open_ || stopping_;
+    });
+    if (!open_ || stopping_) {
+      // The writer may be gone already, and stop() closes the file.
       return Status::error(StatusCode::Unavailable, "the journal is not open");
     }
     if (failed_) {
@@ -731,6 +829,7 @@ Status BackgroundJournal::compact(IngestOrdinal snapshot_ordinal, std::string sn
 
   const std::string temporary = config_.path + ".tmp";
   Status status = Status::success();
+  u64 written_bytes = 0;
   if (file_ != nullptr) {
     std::fclose(file_);
     file_ = nullptr;
@@ -739,7 +838,7 @@ Status BackgroundJournal::compact(IngestOrdinal snapshot_ordinal, std::string sn
   if (fresh == nullptr) {
     status = Status::error(StatusCode::Io, "compaction temporary file could not be created");
   } else {
-    const std::string header = build_file_header(0, 0);
+    const std::string header = build_file_header(header_epoch_, header_created_nanos_);
     if (std::fwrite(header.data(), 1, header.size(), fresh) != header.size()) {
       status = Status::error(StatusCode::Io, "compaction header could not be written");
     }
@@ -749,6 +848,7 @@ Status BackgroundJournal::compact(IngestOrdinal snapshot_ordinal, std::string sn
       record.ordinal = snapshot_ordinal;
       record.body = std::move(snapshot_body);
       const std::string encoded = encode_record_bytes(record);
+      written_bytes = kFileHeaderBytes + encoded.size();
       if (std::fwrite(encoded.data(), 1, encoded.size(), fresh) != encoded.size()) {
         status = Status::error(StatusCode::Io, "compaction snapshot could not be written");
       }
@@ -756,12 +856,18 @@ Status BackgroundJournal::compact(IngestOrdinal snapshot_ordinal, std::string sn
     if (status.ok()) {
       status = sync_file(fresh, config_.fsync_on_flush);
     }
-    std::fclose(fresh);
+    if (std::fclose(fresh) != 0 && status.ok()) {
+      status = Status::error(StatusCode::Io, "compaction temporary file could not be closed");
+    }
   }
   if (status.ok()) {
     status = replace_file_atomically(temporary, config_.path);
   }
-
+  if (!status.ok() && fresh != nullptr) {
+    (void)std::remove(temporary.c_str());
+  }
+  // Statistics and ordinals are read under the queue lock.
+  std::unique_lock<std::mutex> lock(queue_mutex_);
   if (status.ok()) {
     file_ = open_file(config_.path, "r+b");
     if (file_ == nullptr) {
@@ -769,7 +875,7 @@ Status BackgroundJournal::compact(IngestOrdinal snapshot_ordinal, std::string sn
     } else {
       (void)seek_file(file_, 0, SEEK_END);
       stats_.compactions += 1;
-      stats_.bytes_written += kFileHeaderBytes + kRecordHeaderBytes + kRecordPrefixBytes;
+      stats_.bytes_written += written_bytes;
       last_ordinal_written_ = snapshot_ordinal.value();
       expected_ordinal_ = snapshot_ordinal.value() + 1U;
       has_expected_ordinal_ = true;
@@ -795,28 +901,33 @@ Status BackgroundJournal::compact(IngestOrdinal snapshot_ordinal, std::string sn
     }
   }
 
-  {
-    std::unique_lock<std::mutex> lock(queue_mutex_);
-    writer_paused_ = false;
-    stats_.queue_depth = queue_.size();
-  }
+  writer_paused_ = false;
+  stats_.queue_depth = queue_.size();
+  lock.unlock();
   queue_cv_.notify_all();
   return status;
 }
 
 Status BackgroundJournal::stop() {
-  bool should_join = false;
+  std::thread writer;
   {
     std::unique_lock<std::mutex> lock(queue_mutex_);
     if (open_ || writer_.joinable()) {
       stopping_ = true;
       accepting_ = false;
+      idle_cv_.notify_all();
     }
-    should_join = writer_.joinable() && writer_.get_id() != std::this_thread::get_id();
+    if (writer_.joinable()) {
+      writer = std::move(writer_);
+    } else if (open_) {
+      // Another thread is stopping the journal; it is stopped once that is done.
+      idle_cv_.wait(lock, [this]() { return !open_; });
+      return failed_ ? failure_ : Status::success();
+    }
   }
   queue_cv_.notify_all();
-  if (should_join) {
-    writer_.join();
+  if (writer.joinable()) {
+    writer.join();
   }
   std::unique_lock<std::mutex> lock(queue_mutex_);
   Status result = Status::success();
@@ -835,6 +946,7 @@ Status BackgroundJournal::stop() {
   accepting_ = false;
   stats_.open = false;
   stats_.queue_depth = queue_.size();
+  idle_cv_.notify_all();
   return result;
 }
 
@@ -844,6 +956,23 @@ bool BackgroundJournal::has_capacity() const {
   }
   std::unique_lock<std::mutex> lock(queue_mutex_);
   return open_ && accepting_ && !failed_ && queue_.size() < config_.max_queue_depth;
+}
+
+Status BackgroundJournal::admission(std::size_t records) const {
+  if (!config_.enabled) {
+    return Status::error(StatusCode::Refused, "the journal is disabled by configuration");
+  }
+  std::unique_lock<std::mutex> lock(queue_mutex_);
+  if (failed_) {
+    return failure_;
+  }
+  if (!open_ || !accepting_) {
+    return Status::error(StatusCode::Unavailable, "the journal is not accepting records");
+  }
+  if (records > config_.max_queue_depth - std::min(queue_.size(), config_.max_queue_depth)) {
+    return Status::error(StatusCode::Busy, "the journal queue is full");
+  }
+  return Status::success();
 }
 
 JournalStats BackgroundJournal::stats() const {
@@ -886,6 +1015,9 @@ Status replace_file_atomically(const std::string& temporary_path, const std::str
 #else
   if (std::rename(temporary_path.c_str(), final_path.c_str()) != 0) {
     return Status::error(StatusCode::Io, "atomic replace failed");
+  }
+  if (!sync_directory_of(final_path)) {
+    return Status::error(StatusCode::Io, "the directory of the journal could not be synced");
   }
   return Status::success();
 #endif

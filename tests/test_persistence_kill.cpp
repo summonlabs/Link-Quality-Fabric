@@ -212,7 +212,9 @@ LQF_TEST(persistence_kill, crash_between_records_leaves_a_repairable_journal) {
   // Simulate the classic crash residue: a partial record appended to the file.
   {
     std::ifstream stream(journal, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    std::ostringstream bytes;
+    bytes << stream.rdbuf();
+    std::string content = bytes.str();
     stream.close();
     content.append("PARTIAL");
     std::ofstream out(journal, std::ios::binary | std::ios::trunc);

@@ -46,6 +46,9 @@ class LinkRegistry {
                  const ReceiveStamp& received);
   Status advance_generation(const LinkId& link, LinkGeneration generation, const Timestamp& at,
                             const ReceiveStamp& received);
+  // What observe and advance_generation would answer, without changing anything.
+  [[nodiscard]] Status check_observe(const LinkIdentity& link) const;
+  [[nodiscard]] Status check_advance(const LinkId& link, LinkGeneration generation) const;
   Status mark_registered(const LinkIdentity& link, const Timestamp& at, const ReceiveStamp& received);
 
   [[nodiscard]] bool contains(const LinkIdentity& link) const;

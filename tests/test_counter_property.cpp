@@ -101,7 +101,7 @@ class Oracle {
     }
     const unsigned long long modulus =
         reading.width == CounterWidth::Bits32
-            ? static_cast<unsigned long long>(1ULL << 32U)
+            ? 1ULL << 32U
             : std::numeric_limits<unsigned long long>::max();
     const long double ceiling =
         static_cast<long double>(modulus) * static_cast<long double>(config.wrap_ceiling_fraction);
@@ -118,8 +118,7 @@ class Oracle {
     result.has_delta = true;
     result.from_wrap = true;
     result.delta = reading.width == CounterWidth::Bits32
-                       ? static_cast<u64>((static_cast<unsigned long long>(1ULL << 32U) - value_) +
-                                          reading.value)
+                       ? ((u64{1} << 32U) - value_) + reading.value
                        : reading.value - value_;
     rebaseline(reading);
     return result;

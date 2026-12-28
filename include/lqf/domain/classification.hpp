@@ -42,7 +42,7 @@ struct EvidenceRef {
   EvidenceClass evidence_class{EvidenceClass::Real};
   AuthorityRank authority{};
   Unit unit{Unit::None};
-  // Gauge value, or the rate a counter rule was applied to.
+  // Gauge value, or the rate or delta a counter rule was applied to.
   double value{0.0};
   std::optional<u64> counter_reading{};
   std::optional<CounterDelta> delta{};

@@ -53,10 +53,16 @@ CommandSpec dump_spec() {
 // degraded replay or an unreadable header all exit non-zero.
 int verdict(const RecoveryReport& report) {
   if (report.opened && report.header_valid && !report.torn_tail && !report.degraded &&
-      !report.truncated_file && report.status.ok()) {
+      !report.truncated_file && !report.limit_reached && report.status.ok()) {
     return kExitOk;
   }
   Status status = report.status;
+  if (status.ok() && report.limit_reached) {
+    // Everything read so far was intact, but the rest was never looked at.
+    status = Status::error(StatusCode::LimitExceeded,
+                           report.detail.empty() ? std::string("the journal was not read to its end")
+                                                 : report.detail);
+  }
   if (status.ok()) {
     status = Status::error(StatusCode::Corrupt,
                            report.detail.empty() ? std::string("the journal is corrupt or degraded")
@@ -79,14 +85,14 @@ int run_journal_verify(const std::vector<std::string>& argv) {
     return usage_error(spec, parsed.error);
   }
   const std::string path = *parsed.args.find("--journal");
-  if (!file_exists(path)) {
-    return report_failure(StatusCode::NotFound, "journal file does not exist: " + path);
-  }
 
   JournalConfig config;
   JournalReader reader;
-  Outcome<RecoveryReport> opened = reader.open(path, config);
+  Outcome<RecoveryReport> opened = reader.open_for_inspection(path, config);
   if (!opened.ok()) {
+    if (opened.status().code() == StatusCode::NotFound) {
+      return report_failure(opened.status());
+    }
     std::cout << "journal " << path << "\n";
     std::cout << render_recovery_report(reader.report());
     std::cout.flush();
@@ -140,13 +146,10 @@ int run_journal_dump(const std::vector<std::string>& argv) {
     }
     limit = value.value();
   }
-  if (!file_exists(path)) {
-    return report_failure(StatusCode::NotFound, "journal file does not exist: " + path);
-  }
 
   JournalConfig config;
   JournalReader reader;
-  Outcome<RecoveryReport> opened = reader.open(path, config);
+  Outcome<RecoveryReport> opened = reader.open_for_inspection(path, config);
   if (!opened.ok()) {
     return report_failure(opened.status());
   }
@@ -167,7 +170,7 @@ int run_journal_dump(const std::vector<std::string>& argv) {
       break;
     }
     std::cout << text::format_u64(record.ordinal.value()) << " " << to_string(record.kind) << " "
-              << text::format_u64(static_cast<u64>(record.body.size())) << "\n";
+              << text::format_u64(record.body.size()) << "\n";
     printed += 1;
   }
   std::cout.flush();
@@ -177,7 +180,7 @@ int run_journal_dump(const std::vector<std::string>& argv) {
   if (!failure.ok()) {
     return report_failure(failure);
   }
-  if (report.torn_tail || report.degraded || !report.header_valid) {
+  if (report.torn_tail || report.degraded || report.limit_reached || !report.header_valid) {
     return verdict(report);
   }
   return kExitOk;

@@ -42,14 +42,17 @@ the dedup window that fences it.
   truncated, or whose checksum fails **with no intact record after it** is a
   torn tail. The runtime replays everything before it, reports the finding, and
   truncates the file to the last verified record before appending.
-* A record whose checksum fails **with intact records after it** is corruption,
-  not a torn tail: recovery stops, nothing is truncated, and the runtime refuses
-  to open on a history it cannot verify.
+* A record whose length or checksum is damaged **with intact records after it** is
+  corruption, not a torn tail: recovery stops, nothing is truncated, and the
+  runtime refuses to open on a history it cannot verify.
 * A record with an unrecognised kind, or a non-increasing ordinal, stops
   recovery conservatively.
 * A leftover `.tmp` file from an interrupted compaction is never authoritative
   and is discarded; the finding is reported.
 * Recovery stops at configured record and byte limits and reports that it did.
+  The runtime then refuses to open instead of appending behind records it did not
+  read. A record that cannot be applied, for example under smaller limits than it
+  was written with, refuses the start as well.
 
 ## Compaction
 

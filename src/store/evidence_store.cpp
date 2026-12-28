@@ -44,9 +44,7 @@ bool record_matches(const EvidenceRecord& record, const WindowQuery& query) {
   return time >= query.from_nanos && time < query.to_nanos;
 }
 
-}  // namespace
-
-u64 evidence_digest(const Observation& observation) {
+std::string digest_text(const Observation& observation) {
   std::string canonical;
   canonical.append(render_metric_id(observation.metric));
   canonical.push_back('|');
@@ -63,16 +61,108 @@ u64 evidence_digest(const Observation& observation) {
   canonical.append(text::format_u64(observation.authority.value()));
   canonical.push_back('|');
   canonical.append(to_string(observation.provenance.evidence_class));
+  return canonical;
+}
+
+// The digest up to 1.0.0, which left out part of the content. Replay windows in
+// journals of that version carry it, so it still identifies a duplicate.
+u64 legacy_evidence_digest(const Observation& observation) {
+  return fnv1a64(digest_text(observation));
+}
+
+void append_text(std::string& out, const std::string& value) {
+  out.push_back('|');
+  out.append(std::to_string(value.size()));
+  out.push_back(':');
+  out.append(value);
+}
+
+}  // namespace
+
+u64 evidence_digest(const Observation& observation) {
+  std::string canonical = digest_text(observation);
+  const auto* gauge = as_gauge(observation.reading);
+  canonical.push_back('|');
+  canonical.append(text::format_i64(gauge != nullptr ? gauge->validity_nanos : 0));
+  canonical.push_back('|');
+  canonical.append(observation.interval_nanos.has_value()
+                       ? text::format_i64(*observation.interval_nanos)
+                       : std::string("-"));
+  canonical.push_back('|');
+  canonical.append(observation.observed_at.synchronized ? "synchronized" : "unsynchronized");
+  canonical.push_back('|');
+  canonical.append(to_string(observation.provenance.transport));
+  canonical.push_back('|');
+  canonical.append(observation.provenance.clock_synchronized ? "clock" : "no-clock");
+  canonical.push_back('|');
+  canonical.append(text::format_i64(observation.provenance.declared_clock_offset_nanos));
+  append_text(canonical, observation.provenance.origin);
+  append_text(canonical, observation.provenance.producer);
   return fnv1a64(canonical);
 }
 
-bool EvidenceStore::admit_stream(const StreamKey& key) {
-  const std::size_t used = streams_per_link_[key.link];
-  if (used >= limits_.max_streams_per_link) {
-    return false;
+Status EvidenceStore::check_stream(const StreamKey& key, EvidenceOrigin origin) const {
+  const auto used = streams_per_link_.find(key.link);
+  if (used != streams_per_link_.end() && used->second >= limits_.max_streams_per_link) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "stream capacity of " + std::to_string(limits_.max_streams_per_link) +
+                             " reached for this link");
   }
-  streams_per_link_[key.link] = used + 1;
-  return true;
+  // Evidence that is replayed was accepted once, by a version that did not bound
+  // the sources of a link: the bound applies to what arrives now.
+  const auto sources = sources_per_link_.find(key.link);
+  if (origin == EvidenceOrigin::Live && sources != sources_per_link_.end() &&
+      sources->second.size() >= limits_.max_sources_per_link &&
+      sources->second.find(key.source.id) == sources->second.end()) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "source capacity of " + std::to_string(limits_.max_sources_per_link) +
+                             " reached for this link");
+  }
+  return Status::success();
+}
+
+StreamState& EvidenceStore::create_stream(const StreamKey& key) {
+  StreamState fresh;
+  fresh.key = key;
+  StreamState& stream = streams_.emplace(key, std::move(fresh)).first->second;
+  streams_per_link_[key.link] += 1;
+  sources_per_link_[key.link].insert(key.source.id);
+  return stream;
+}
+
+Status EvidenceStore::check_sequence(const StreamState& stream,
+                                     const Observation& observation) const {
+  if (!stream.has_watermark) {
+    return Status::success();
+  }
+  const u64 sequence = observation.sequence.value();
+  const auto accepted = stream.dedup.find(sequence);
+  if (accepted != stream.dedup.end()) {
+    if (accepted->second == evidence_digest(observation) ||
+        accepted->second == legacy_evidence_digest(observation)) {
+      return Status::error(StatusCode::Duplicate,
+                           "sequence " + text::format_u64(sequence) + " was already accepted");
+    }
+    return Status::error(StatusCode::IdMismatch,
+                         "sequence " + text::format_u64(sequence) +
+                             " was already accepted with different content");
+  }
+  // The window keeps the sequences closer to the watermark than its size. What
+  // it no longer covers cannot be told from a replay.
+  if (sequence < stream.watermark && stream.watermark - sequence >= limits_.max_dedup_window) {
+    return Status::error(StatusCode::Fenced,
+                         "sequence " + text::format_u64(sequence) +
+                             " is older than the verification window of " +
+                             text::format_u64(limits_.max_dedup_window));
+  }
+  return Status::success();
+}
+
+Status EvidenceStore::admission(const Observation& observation) const {
+  const StreamKey key{observation.link, observation.metric, observation.lane, observation.source};
+  const auto entry = streams_.find(key);
+  return entry == streams_.end() ? check_stream(key, EvidenceOrigin::Live)
+                                 : check_sequence(entry->second, observation);
 }
 
 Outcome<IngestOutcome> EvidenceStore::append(const Observation& observation,
@@ -80,51 +170,34 @@ Outcome<IngestOutcome> EvidenceStore::append(const Observation& observation,
                                              EvidenceOrigin origin,
                                              const CounterContinuityConfig& counter_config) {
   const StreamKey key{observation.link, observation.metric, observation.lane, observation.source};
-  auto entry = streams_.find(key);
+  const auto entry = streams_.find(key);
   if (entry == streams_.end()) {
-    if (!admit_stream(key)) {
-      return Status::error(StatusCode::LimitExceeded,
-                           "stream capacity of " +
-                               std::to_string(limits_.max_streams_per_link) +
-                               " reached for this link");
+    const Status admitted = check_stream(key, origin);
+    if (!admitted.ok()) {
+      return admitted;
     }
-    StreamState fresh;
-    fresh.key = key;
-    entry = streams_.emplace(key, std::move(fresh)).first;
   }
-  StreamState& stream = entry->second;
+  StreamState& stream = entry == streams_.end() ? create_stream(key) : entry->second;
 
   const u64 sequence = observation.sequence.value();
   const u64 digest = evidence_digest(observation);
   IngestOutcome outcome;
 
-  if (stream.has_watermark) {
-    const auto duplicate = stream.dedup.find(sequence);
-    if (duplicate != stream.dedup.end()) {
-      if (duplicate->second == digest) {
-        stream.stats.duplicates += 1;
-        outcome.duplicate = true;
-        outcome.reason = ReasonCode::None;
-        outcome.stream_depth = stream.recent.size();
-        return outcome;
-      }
-      stream.stats.rejected += 1;
-      return Status::error(StatusCode::IdMismatch,
-                           "sequence " + text::format_u64(sequence) +
-                               " was already accepted with different content");
-    }
-    if (sequence < stream.watermark) {
-      const u64 distance = stream.watermark - sequence;
-      if (distance > static_cast<u64>(limits_.max_dedup_window)) {
-        stream.stats.rejected += 1;
-        return Status::error(StatusCode::Fenced,
-                             "sequence " + text::format_u64(sequence) +
-                                 " is older than the verification window of " +
-                                 text::format_u64(limits_.max_dedup_window));
-      }
-      stream.stats.reordered += 1;
-      outcome.reordered = true;
-    }
+  const Status admissible = check_sequence(stream, observation);
+  if (admissible.code() == StatusCode::Duplicate) {
+    stream.stats.duplicates += 1;
+    outcome.duplicate = true;
+    outcome.reason = ReasonCode::None;
+    outcome.stream_depth = stream.recent.size();
+    return outcome;
+  }
+  if (!admissible.ok()) {
+    stream.stats.rejected += 1;
+    return admissible;
+  }
+  if (stream.has_watermark && sequence < stream.watermark) {
+    stream.stats.reordered += 1;
+    outcome.reordered = true;
   }
 
   EvidenceRecord record;
@@ -143,7 +216,7 @@ Outcome<IngestOutcome> EvidenceStore::append(const Observation& observation,
   while (!stream.dedup.empty()) {
     const u64 oldest = stream.dedup.begin()->first;
     if (stream.watermark >= oldest &&
-        stream.watermark - oldest >= static_cast<u64>(limits_.max_dedup_window)) {
+        stream.watermark - oldest >= limits_.max_dedup_window) {
       stream.dedup.erase(stream.dedup.begin());
     } else {
       break;
@@ -153,6 +226,11 @@ Outcome<IngestOutcome> EvidenceStore::append(const Observation& observation,
   const bool feed = !stream.has_fed_sequence || sequence > stream.fed_sequence;
   if (is_counter(observation.reading)) {
     const auto* counter = as_counter(observation.reading);
+    if (counter != nullptr && !feed) {
+      // A late reading is kept as evidence but is no step of the counter.
+      outcome.counter_event = CounterEvent::SequenceRegressed;
+      outcome.reason = ReasonCode::CounterSequenceRegressed;
+    }
     if (counter != nullptr && feed) {
       CounterObservation counter_observation;
       counter_observation.value = counter->value;
@@ -274,7 +352,12 @@ std::vector<EvidenceRecord> EvidenceStore::retained_records() const {
       }
     }
   }
+  // In the order of arrival: a snapshot that replays them in any other order
+  // feeds a late sample to the continuity engine and reports another step.
   std::sort(result.begin(), result.end(), [](const EvidenceRecord& lhs, const EvidenceRecord& rhs) {
+    if (lhs.ordinal != rhs.ordinal) {
+      return lhs.ordinal < rhs.ordinal;
+    }
     if (lhs.observation.link != rhs.observation.link) {
       return lhs.observation.link < rhs.observation.link;
     }
@@ -307,16 +390,14 @@ std::vector<std::pair<u64, u64>> EvidenceStore::dedup_window(const StreamKey& ke
 
 Status EvidenceStore::seed_dedup_window(const StreamKey& key,
                                         const std::vector<std::pair<u64, u64>>& entries) {
-  auto entry = streams_.find(key);
+  const auto entry = streams_.find(key);
   if (entry == streams_.end()) {
-    if (!admit_stream(key)) {
-      return Status::error(StatusCode::LimitExceeded, "stream capacity reached for this link");
+    const Status admitted = check_stream(key, EvidenceOrigin::Recovered);
+    if (!admitted.ok()) {
+      return admitted;
     }
-    StreamState fresh;
-    fresh.key = key;
-    entry = streams_.emplace(key, std::move(fresh)).first;
   }
-  StreamState& stream = entry->second;
+  StreamState& stream = entry == streams_.end() ? create_stream(key) : entry->second;
   for (const auto& item : entries) {
     stream.dedup[item.first] = item.second;
     if (!stream.has_watermark || item.first > stream.watermark) {
@@ -350,6 +431,7 @@ std::size_t EvidenceStore::drop_link(const LinkIdentity& link) {
     }
   }
   streams_per_link_.erase(link);
+  sources_per_link_.erase(link);
   std::deque<EvidenceRecord> kept;
   for (const EvidenceRecord& record : history_) {
     if (!(record.observation.link == link)) {
@@ -364,6 +446,7 @@ void EvidenceStore::clear() noexcept {
   streams_.clear();
   history_.clear();
   streams_per_link_.clear();
+  sources_per_link_.clear();
 }
 
 }  // namespace lqf

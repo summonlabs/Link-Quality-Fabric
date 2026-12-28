@@ -166,7 +166,7 @@ Status decode_frame_payload(std::string_view payload, u32 payload_crc, Frame& ou
   if (crc32c(payload) != payload_crc) {
     return Status::error(StatusCode::Corrupt, "frame checksum does not match");
   }
-  const u8 raw_type = static_cast<u8>(static_cast<unsigned char>(payload.front()));
+  const u8 raw_type = static_cast<unsigned char>(payload.front());
   if (!type_is_known(raw_type)) {
     return Status::error(StatusCode::Protocol, "frame message type is not recognised");
   }
@@ -180,7 +180,17 @@ Status encode_error_reply(const ErrorReply& reply, std::string& out) {
   limits.max_string_bytes = 512;
   Writer writer(limits);
   writer.put_u8(static_cast<u8>(reply.code));
-  writer.put_text(reply.message, limits.max_string_bytes);
+  // A longer message is cut, never refused: a refusal that cannot be encoded
+  // would close the connection without telling the peer why. The cut does not
+  // split a UTF-8 sequence.
+  std::size_t length = reply.message.size();
+  if (length > limits.max_string_bytes) {
+    length = limits.max_string_bytes;
+    while (length > 0 && (static_cast<unsigned char>(reply.message[length]) & 0xC0U) == 0x80U) {
+      --length;
+    }
+  }
+  writer.put_text(reply.message.substr(0, length), limits.max_string_bytes);
   if (!writer.ok()) {
     return writer.status();
   }
@@ -198,6 +208,9 @@ Status decode_error_reply(std::string_view body, ErrorReply& out) {
   }
   if (raw_code > static_cast<u8>(StatusCode::Internal)) {
     return Status::error(StatusCode::Protocol, "error code is out of range");
+  }
+  if (raw_code == static_cast<u8>(StatusCode::Ok)) {
+    return Status::error(StatusCode::Protocol, "an error reply must not carry the success code");
   }
   out.code = static_cast<StatusCode>(raw_code);
   if (!reader.get_text(out.message, limits.max_string_bytes)) {

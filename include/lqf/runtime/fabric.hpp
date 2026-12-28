@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -143,6 +144,13 @@ class LQF_API Fabric {
   // state lock is held, which is what makes the ordinal order equal to the file
   // order and the queue order.
   Status journal_append(JournalRecordKind kind, std::string body);
+  // Whether the journal takes a record of this size now. Asked before the state
+  // changes; a refusal is counted.
+  Status journal_admission(std::size_t body_bytes);
+  // Ingestion of one observation; `reason` names why it was refused.
+  Outcome<IngestOutcome> ingest_one(const Observation& observation, ReasonCode& reason);
+  // Drops what belongs to the link generations the retention bound evicted.
+  std::size_t drop_evicted();
   [[nodiscard]] Status build_snapshot(std::string& out, IngestOrdinal& ordinal) const;
   void maybe_compact();
 
@@ -156,11 +164,13 @@ class LQF_API Fabric {
   CapabilityRegistry capabilities_;
   LinkRegistry links_;
   EvidenceStore evidence_;
-  std::unique_ptr<BackgroundJournal> journal_{};
+  std::shared_ptr<BackgroundJournal> journal_{};
 
   IngestOrdinal next_ordinal_{};
   u64 records_since_compaction_{0};
-  bool persistence_degraded_{false};
+  u64 bytes_since_compaction_{0};
+  std::once_flag close_once_{};
+  Status close_status_{};
   // Read path counters are atomic: readers hold a shared lock and must never
   // write shared state.
   mutable std::atomic<u64> queries_served_{0};
@@ -169,7 +179,7 @@ class LQF_API Fabric {
   mutable std::atomic<u64> inspections_{0};
   FabricStats stats_{};
   RecoveryReport recovery_{};
-  bool open_{true};
+  std::atomic<bool> open_{true};
 };
 
 template <class Archive>

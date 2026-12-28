@@ -15,6 +15,7 @@
 // every printed quality state is one the library returned, and every failure
 // path prints the lqf::Status text and exits non-zero.
 
+#include <cstdio>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -25,6 +26,18 @@
 namespace {
 
 constexpr const char* kVersion = "lqf " LQF_VERSION_STRING;
+
+// Exit code 0 promises that the result was printed. The C++ stream can stay good
+// although the write behind it failed, so the C stream is asked as well.
+int finish(int code) {
+  std::cout.flush();
+  const bool written =
+      std::cout.good() && std::fflush(stdout) == 0 && std::ferror(stdout) == 0;
+  if (code == lqf::cli::kExitOk && !written) {
+    return lqf::cli::report_failure(lqf::StatusCode::Io, "the output could not be written");
+  }
+  return code;
+}
 
 }  // namespace
 
@@ -42,11 +55,11 @@ int main(int argc, char** argv) {
   const std::string command = arguments.front();
   if (command == "--version") {
     std::cout << kVersion << "\n";
-    return lqf::cli::kExitOk;
+    return finish(lqf::cli::kExitOk);
   }
   if (command == "--help" || command == "-h" || command == "help") {
     lqf::cli::print_top_level_usage(std::cout);
-    return lqf::cli::kExitOk;
+    return finish(lqf::cli::kExitOk);
   }
 
   const std::vector<std::string> rest(arguments.begin() + 1, arguments.end());
@@ -54,31 +67,31 @@ int main(int argc, char** argv) {
     return lqf::cli::run_serve(rest);
   }
   if (command == "shutdown") {
-    return lqf::cli::run_shutdown(rest);
+    return finish(lqf::cli::run_shutdown(rest));
   }
   if (command == "journal-verify") {
-    return lqf::cli::run_journal_verify(rest);
+    return finish(lqf::cli::run_journal_verify(rest));
   }
   if (command == "journal-dump") {
-    return lqf::cli::run_journal_dump(rest);
+    return finish(lqf::cli::run_journal_dump(rest));
   }
   if (command == "emit") {
-    return lqf::cli::run_emit(rest);
+    return finish(lqf::cli::run_emit(rest));
   }
   if (command == "query") {
-    return lqf::cli::run_query(rest);
+    return finish(lqf::cli::run_query(rest));
   }
   if (command == "explain") {
-    return lqf::cli::run_explain(rest);
+    return finish(lqf::cli::run_explain(rest));
   }
   if (command == "inspect") {
-    return lqf::cli::run_inspect(rest);
+    return finish(lqf::cli::run_inspect(rest));
   }
   if (command == "metrics") {
-    return lqf::cli::run_metrics(rest);
+    return finish(lqf::cli::run_metrics(rest));
   }
   if (command == "policy") {
-    return lqf::cli::run_policy(rest);
+    return finish(lqf::cli::run_policy(rest));
   }
 
   std::cerr << "lqf: unknown command: " << command << "\n";

@@ -15,6 +15,7 @@
 #define LQF_TRANSPORT_MESSAGES_HPP
 
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "lqf/domain/capability.hpp"
@@ -25,6 +26,17 @@
 #include "lqf/transport/frame.hpp"
 
 namespace lqf {
+
+// The text of an explanation is a whole rendered report. It is bounded by the
+// frame that carries it instead of the bound for single fields, which a report
+// over a few metrics already exceeds.
+[[nodiscard]] inline CodecLimits rendered_text_limits(CodecLimits limits,
+                                                      const FrameLimits& frames) {
+  if (limits.max_string_bytes < frames.max_frame_bytes) {
+    limits.max_string_bytes = frames.max_frame_bytes;
+  }
+  return limits;
+}
 
 struct HelloRequest {
   u32 protocol_version{1};
@@ -111,6 +123,17 @@ struct RecoverySummary {
   StatusCode status{StatusCode::Ok};
 };
 
+// A flag byte is zero or one on the wire. The decoder refuses everything else
+// instead of reading it as "true".
+template <class Archive>
+void visit_flag(Archive& archive, u8& value) {
+  bool flag = value != 0;
+  archive.field(flag);
+  if constexpr (std::is_same_v<Archive, Decoder>) {
+    value = flag ? u8{1} : u8{0};
+  }
+}
+
 template <class Archive>
 void visit_fields(Archive& archive, HelloRequest& value) {
   archive.field(value.protocol_version);
@@ -123,7 +146,7 @@ void visit_fields(Archive& archive, WelcomeReply& value) {
   archive.field(value.protocol_version);
   archive.field(value.server_epoch);
   archive.field(value.max_frame_bytes);
-  archive.field(value.accepted);
+  visit_flag(archive, value.accepted);
   archive.field(value.detail);
 }
 
@@ -131,7 +154,7 @@ template <class Archive>
 void visit_fields(Archive& archive, CapabilityAck& value) {
   archive.field(value.revision);
   archive.field(value.reason);
-  archive.field(value.duplicate);
+  visit_flag(archive, value.duplicate);
 }
 
 template <class Archive>
@@ -168,7 +191,7 @@ void visit_fields(Archive& archive, ShutdownRequest& value) {
 
 template <class Archive>
 void visit_fields(Archive& archive, ShutdownAck& value) {
-  archive.field(value.accepted);
+  visit_flag(archive, value.accepted);
   archive.field(value.detail);
 }
 
@@ -190,7 +213,7 @@ void visit_fields(Archive& archive, PolicyDocumentRequest& value) {
 template <class Archive>
 void visit_fields(Archive& archive, PolicyDocumentReply& value) {
   archive.field(value.record);
-  archive.field(value.found);
+  visit_flag(archive, value.found);
   archive.field(value.detail);
 }
 

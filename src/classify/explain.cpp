@@ -40,6 +40,16 @@ std::string render_policy_document(const PolicyDocument& document) {
   out.append(" min-rate-interval-ns=");
   out.append(text::format_i64(document.freshness.min_rate_interval_nanos));
   out.push_back('\n');
+  for (const auto& entry : document.freshness.family_validity_nanos) {
+    out.append("  freshness-family ");
+    out.append(to_string(entry.first));
+    out.append(" validity-ns=");
+    out.append(text::format_i64(entry.second));
+    out.push_back('\n');
+  }
+  out.append("  conflicting-dominates=");
+  out.append(document.aggregation.conflicting_dominates ? "true" : "false");
+  out.push_back('\n');
   for (std::size_t index = 0; index < kQualityStateCount; ++index) {
     out.append("  severity ");
     out.append(to_string(static_cast<QualityState>(index)));
@@ -63,6 +73,12 @@ std::string render_policy_document(const PolicyDocument& document) {
     out.append(text::format_i64(rule.max_continuity_gap_nanos));
     out.append(" wrap-inference=");
     out.append(rule.wrap_inference ? "true" : "false");
+    if (rule.wrap_inference) {
+      out.append(" wrap-ceiling=");
+      out.append(text::format_double(rule.wrap_ceiling_fraction));
+      out.append(" wrap-floor=");
+      out.append(text::format_double(rule.wrap_floor_fraction));
+    }
     out.push_back('\n');
     for (const ThresholdBand& band : rule.bands) {
       out.append("    band ");
@@ -73,6 +89,10 @@ std::string render_policy_document(const PolicyDocument& document) {
       out.append(band.upper.has_value() ? text::format_double(*band.upper) : std::string("inf"));
       out.append(") -> ");
       out.append(to_string(band.state));
+      if (!band.label.empty()) {
+        out.append(" label=");
+        out.append(band.label);
+      }
       out.push_back('\n');
     }
   }

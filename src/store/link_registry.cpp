@@ -19,8 +19,7 @@
 
 namespace lqf {
 
-Status LinkRegistry::observe(const LinkIdentity& link, const Timestamp& observed_at,
-                             const ReceiveStamp& received) {
+Status LinkRegistry::check_observe(const LinkIdentity& link) const {
   const Status validation = validate_link_identity(link);
   if (!validation.ok()) {
     return validation;
@@ -32,6 +31,32 @@ Status LinkRegistry::observe(const LinkIdentity& link, const Timestamp& observed
                            "link identity capacity of " + std::to_string(limits_.max_links) +
                                " reached");
     }
+    return Status::success();
+  }
+  if (link.generation < current->second && !contains(link)) {
+    // An older generation that is not retained is only admitted while the
+    // retention bound has room. Otherwise a generation that was evicted would
+    // come back with an empty replay fence, and the bound would not hold.
+    const auto generations = generations_.find(link.id);
+    if (generations != generations_.end() &&
+        generations->second.size() >= limits_.max_generations_per_link) {
+      return Status::error(StatusCode::Fenced,
+                           "generation " + text::format_u64(link.generation.value()) +
+                               " is no longer retained; the current generation is " +
+                               text::format_u64(current->second.value()));
+    }
+  }
+  return Status::success();
+}
+
+Status LinkRegistry::observe(const LinkIdentity& link, const Timestamp& observed_at,
+                             const ReceiveStamp& received) {
+  const Status admissible = check_observe(link);
+  if (!admissible.ok()) {
+    return admissible;
+  }
+  const auto current = current_.find(link.id);
+  if (current == current_.end()) {
     current_.emplace(link.id, link.generation);
     generations_[link.id].push_back(link);
   } else if (link.generation > current->second) {
@@ -39,6 +64,10 @@ Status LinkRegistry::observe(const LinkIdentity& link, const Timestamp& observed
     if (!advanced.ok()) {
       return advanced;
     }
+  } else if (!contains(link)) {
+    // Kept in order, so that the oldest generation is the one that is evicted.
+    std::vector<LinkIdentity>& generations = generations_[link.id];
+    generations.insert(std::upper_bound(generations.begin(), generations.end(), link), link);
   }
   return note_evidence(link, observed_at, received);
 }
@@ -64,8 +93,7 @@ Status LinkRegistry::note_evidence(const LinkIdentity& link, const Timestamp& ob
   return Status::success();
 }
 
-Status LinkRegistry::advance_generation(const LinkId& link, LinkGeneration generation,
-                                        const Timestamp& at, const ReceiveStamp& received) {
+Status LinkRegistry::check_advance(const LinkId& link, LinkGeneration generation) const {
   const Status validation =
       validate_identity_text(link.value(), kMaxIdentityBytes, "link id");
   if (!validation.ok()) {
@@ -82,16 +110,27 @@ Status LinkRegistry::advance_generation(const LinkId& link, LinkGeneration gener
                                " is older than the current generation " +
                                text::format_u64(current->second.value()));
     }
+  } else if (current_.size() >= limits_.max_links) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "link identity capacity of " + std::to_string(limits_.max_links) +
+                             " reached");
+  }
+  return Status::success();
+}
+
+Status LinkRegistry::advance_generation(const LinkId& link, LinkGeneration generation,
+                                        const Timestamp& at, const ReceiveStamp& received) {
+  const Status admissible = check_advance(link, generation);
+  if (!admissible.ok()) {
+    return admissible;
+  }
+  const auto current = current_.find(link);
+  if (current != current_.end()) {
     if (generation == current->second) {
       return Status::success();
     }
     current->second = generation;
   } else {
-    if (current_.size() >= limits_.max_links) {
-      return Status::error(StatusCode::LimitExceeded,
-                           "link identity capacity of " + std::to_string(limits_.max_links) +
-                               " reached");
-    }
     current_.emplace(link, generation);
   }
 

@@ -77,11 +77,12 @@ LQF_TEST(shutdown, ingestion_accepted_before_close_is_durable) {
   std::atomic<std::size_t> refused{0};
   std::vector<std::thread> threads;
   for (std::size_t index = 0; index < 2; ++index) {
-    threads.emplace_back([&, index]() {
-      u64 sequence = 1;
+    threads.emplace_back([&]() {
+      u64 sequence = 0;
       while (!stop.load()) {
+        sequence += 1;
         const Outcome<IngestOutcome> outcome = fabric.value()->ingest(
-            make_gauge(link, source, kRxLevel, -3.0, sequence++,
+            make_gauge(link, source, kRxLevel, -3.0, sequence,
                        1'700'000'000'000'000'000LL + static_cast<i64>(sequence) * 1'000'000LL,
                        Unit::DecibelMilliwatt));
         if (outcome.ok() && outcome.value().accepted) {

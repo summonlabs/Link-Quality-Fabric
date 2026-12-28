@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
   lqf::test::TestOptions options;
   options.suite = argument_value(arguments, "--suite");
   options.filter = argument_value(arguments, "--filter");
+  options.exact = argument_value(arguments, "--case");
   options.list = has_argument(arguments, "--list");
   options.verbose = has_argument(arguments, "--verbose");
   const std::string seed = argument_value(arguments, "--seed");

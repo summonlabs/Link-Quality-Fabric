@@ -139,10 +139,10 @@ Status validate_link_identity(const LinkIdentity& identity) {
 }
 
 Status validate_provenance(const Provenance& provenance, std::size_t max_origin_bytes) {
-  if (provenance.transport == TransportKind::Count) {
+  if (provenance.transport >= TransportKind::Count) {
     return Status::error(StatusCode::Invalid, "transport kind is out of range");
   }
-  if (provenance.evidence_class == EvidenceClass::Count) {
+  if (provenance.evidence_class >= EvidenceClass::Count) {
     return Status::error(StatusCode::Invalid, "evidence class is out of range");
   }
   if (!provenance.origin.empty()) {

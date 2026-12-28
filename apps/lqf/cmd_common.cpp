@@ -171,7 +171,10 @@ ParseResult parse_arguments(const CommandSpec& spec, const std::vector<std::stri
         result.error = "option " + name + " does not take a value";
         return result;
       }
-      result.args.flags.insert(name);
+      if (!result.args.flags.insert(name).second) {
+        result.error = "option " + name + " is given more than once";
+        return result;
+      }
       continue;
     }
     std::string value;
@@ -183,7 +186,20 @@ ParseResult parse_arguments(const CommandSpec& spec, const std::vector<std::stri
       result.error = "option " + name + " requires a value";
       return result;
     }
-    result.args.values[name] = std::move(value);
+    if (value.empty()) {
+      result.error = "option " + name + " requires a value";
+      return result;
+    }
+    // "--journal --shutdown-token" is a forgotten path, not a file of that name.
+    // A value that really starts like an option is written as --name=value.
+    if (!has_inline_value && value.compare(0, 2, "--") == 0) {
+      result.error = "option " + name + " requires a value, received the option " + value;
+      return result;
+    }
+    if (!result.args.values.emplace(name, std::move(value)).second) {
+      result.error = "option " + name + " is given more than once";
+      return result;
+    }
   }
   for (const std::string& required : spec.required) {
     if (result.args.values.find(required) == result.args.values.end()) {
@@ -258,7 +274,7 @@ int usage_error(const CommandSpec& spec, const std::string& message) {
 
 int report_failure(const Status& status) {
   std::cerr << "lqf: error: " << status.to_text() << "\n";
-  return status.ok() ? kExitOk : kExitFailure;
+  return kExitFailure;
 }
 
 int report_failure(StatusCode code, const std::string& message) {
@@ -528,8 +544,7 @@ Outcome<std::unique_ptr<OfflineJournalFabric>> open_offline_journal(
   }
   std::error_code error;
   const std::filesystem::path source(journal_path);
-  const i64 stamp = static_cast<i64>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
+  const i64 stamp = std::chrono::steady_clock::now().time_since_epoch().count();
   std::filesystem::path copy = std::filesystem::temp_directory_path(error);
   if (error) {
     return Status::error(StatusCode::Io,

@@ -13,6 +13,8 @@
 
 #include "lqf/domain/observation.hpp"
 
+#include <algorithm>
+
 #include "lqf/core/text.hpp"
 
 namespace lqf {
@@ -31,9 +33,20 @@ Status validate_observation(const Observation& observation, const MetricDescript
   if (!status.ok()) {
     return status;
   }
-  status = validate_provenance(observation.provenance, limits.max_origin_bytes);
+  status = validate_provenance(observation.provenance,
+                               std::max(limits.max_origin_bytes, limits.max_producer_bytes));
   if (!status.ok()) {
     return status;
+  }
+  if (observation.provenance.origin.size() > limits.max_origin_bytes) {
+    return Status::error(StatusCode::Invalid, "provenance origin exceeds " +
+                                                  std::to_string(limits.max_origin_bytes) +
+                                                  " bytes");
+  }
+  if (observation.provenance.producer.size() > limits.max_producer_bytes) {
+    return Status::error(StatusCode::Invalid, "provenance producer exceeds " +
+                                                  std::to_string(limits.max_producer_bytes) +
+                                                  " bytes");
   }
   if (observation.unit == Unit::None) {
     return Status::error(StatusCode::Invalid,
@@ -69,6 +82,9 @@ Status validate_observation(const Observation& observation, const MetricDescript
       return Status::error(StatusCode::Invalid,
                            "counter reading must be declared in count or bytes: " +
                                render_metric_id(observation.metric));
+    }
+    if (counter->width > CounterWidth::Bits64) {
+      return Status::error(StatusCode::Invalid, "counter width is out of range");
     }
     if (!counter_value_in_range(counter->value, counter->width)) {
       return Status::error(StatusCode::Invalid,

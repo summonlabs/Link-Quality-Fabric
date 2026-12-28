@@ -28,19 +28,20 @@ child process, and it fails the test rather than passing it.
 | `transport` | The full protocol over real loopback TCP, protocol errors answered and survivable, oversized frames refused before allocation, the wakeup channel, and a refusal for an unconnected client. |
 | `multiprocess` | The full protocol across two operating system processes, malformed framing survivable by the server process, and four concurrent client processes with distinct source incarnations producing exactly the expected accepted count. |
 | `lock_audit` | The audit detects re-entrancy and order inversion when they are deliberately created, and the runtime workload then reports zero violations. |
+| `test_contract_*` | One program per subject (codec, journal, transport, cli, fabric, store, quality, policy) with the cases that pin the documented contracts. |
 
 ## Results
 
-* Release: 18 of 18 suites pass.
-* Debug: 18 of 18 suites pass.
-* AddressSanitizer (`-DLQF_SANITIZE=address`, RelWithDebInfo): 18 of 18 suites
-  pass with no sanitizer report. MSVC AddressSanitizer does not provide leak
+* Release: 26 of 26 CTest entries pass.
+* Debug: 26 of 26 CTest entries pass.
+* AddressSanitizer (`-DLQF_SANITIZE=address`, RelWithDebInfo): 26 of 26
+  entries pass with no sanitizer report. MSVC AddressSanitizer does not provide leak
   detection on this platform, so no leak claim is made.
 * Install and downstream: `cmake --install` produces the package, and an
   independent project outside the repository builds against it with
   `find_package(LinkQualityFabric 1.0 REQUIRED)` and runs correctly.
 * The command line tool was exercised end to end over the wire: serve, emit,
-  query, explain, inspect, metrics, policy, flush, journal-verify, journal-dump
+  query, explain, inspect, metrics, policy, journal-verify, journal-dump
   and shutdown, including the refusal paths for a wrong token, a missing journal
   and malformed arguments.
 * Examples and benchmark build and run from the release tree.

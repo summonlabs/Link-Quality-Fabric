@@ -45,7 +45,8 @@ struct Registry {
 };
 
 Registry& registry() {
-  static Registry instance;
+  // Never destroyed: a lock with static storage duration can outlive it.
+  static Registry& instance = *new Registry;
   return instance;
 }
 
@@ -94,17 +95,28 @@ void remember_name(Registry& reg, const void* id, const char* name) {
 
 namespace detail {
 
-thread_local std::vector<const void*> tls_held;
-thread_local std::vector<std::string> tls_held_names;
+// The locks this thread holds. Plain memory without a destructor: MinGW gives
+// the memory of thread-local objects back before it runs their destructors,
+// which corrupted the heap at the end of every thread. A name stays valid while
+// its lock is held.
+struct HeldLocks {
+  std::size_t count;
+  const void* ids[kMaxHeldPerThread];
+  const char* names[kMaxHeldPerThread];
+};
 
-void before_acquire(const void* id, const char* name, LockMode /*mode*/) noexcept {
+thread_local HeldLocks tls_held{};
+
+namespace {
+
+void note_acquire(const void* id, const char* name, bool blocking) noexcept {
 #if defined(LQF_LOCK_TRACKING) && LQF_LOCK_TRACKING
   try {
     const char* own_name = name == nullptr ? "unnamed" : name;
     Registry& reg = registry();
     bool reentrant = false;
-    for (const void* held : tls_held) {
-      if (held == id) {
+    for (std::size_t index = 0; index < tls_held.count; ++index) {
+      if (tls_held.ids[index] == id) {
         reentrant = true;
         break;
       }
@@ -121,10 +133,10 @@ void before_acquire(const void* id, const char* name, LockMode /*mode*/) noexcep
         reg.recent.erase(reg.recent.begin());
       }
       reg.recent.push_back(std::move(violation));
-    } else if (!tls_held.empty()) {
+    } else if (blocking && tls_held.count > 0) {
       std::lock_guard<std::mutex> guard(reg.mutex);
-      for (std::size_t index = 0; index < tls_held.size(); ++index) {
-        const void* held = tls_held[index];
+      for (std::size_t index = 0; index < tls_held.count; ++index) {
+        const void* held = tls_held.ids[index];
         if (reaches(reg.edges, id, held, 0)) {
           reg.violations += 1;
           reg.inversion += 1;
@@ -138,8 +150,7 @@ void before_acquire(const void* id, const char* name, LockMode /*mode*/) noexcep
           reg.recent.push_back(std::move(violation));
         }
         remember_name(reg, id, own_name);
-        remember_name(reg, held, index < tls_held_names.size() ? tls_held_names[index].c_str()
-                                                              : "unknown");
+        remember_name(reg, held, tls_held.names[index]);
         bool present = false;
         for (const Edge& edge : reg.edges) {
           if (edge.from == held && edge.to == id) {
@@ -161,9 +172,10 @@ void before_acquire(const void* id, const char* name, LockMode /*mode*/) noexcep
         }
       }
     }
-    if (tls_held.size() < kMaxHeldPerThread) {
-      tls_held.push_back(id);
-      tls_held_names.emplace_back(own_name);
+    if (tls_held.count < kMaxHeldPerThread) {
+      tls_held.ids[tls_held.count] = id;
+      tls_held.names[tls_held.count] = own_name;
+      tls_held.count += 1;
     }
   } catch (...) {
     // The audit must never change behaviour or throw out of an acquisition.
@@ -171,17 +183,46 @@ void before_acquire(const void* id, const char* name, LockMode /*mode*/) noexcep
 #else
   (void)id;
   (void)name;
+  (void)blocking;
+#endif
+}
+
+}  // namespace
+
+void before_acquire(const void* id, const char* name, LockMode /*mode*/) noexcept {
+  note_acquire(id, name, true);
+}
+
+void before_try_acquire(const void* id, const char* name) noexcept {
+  note_acquire(id, name, false);
+}
+
+void forget(const void* id) noexcept {
+#if defined(LQF_LOCK_TRACKING) && LQF_LOCK_TRACKING
+  Registry& reg = registry();
+  const std::lock_guard<std::mutex> guard(reg.mutex);
+  reg.edges.erase(std::remove_if(reg.edges.begin(), reg.edges.end(),
+                                 [id](const Edge& edge) { return edge.from == id || edge.to == id; }),
+                  reg.edges.end());
+  reg.names.erase(std::remove_if(reg.names.begin(), reg.names.end(),
+                                 [id](const std::pair<const void*, std::string>& entry) {
+                                   return entry.first == id;
+                                 }),
+                  reg.names.end());
+#else
+  (void)id;
 #endif
 }
 
 void after_release(const void* id) noexcept {
 #if defined(LQF_LOCK_TRACKING) && LQF_LOCK_TRACKING
-  for (std::size_t index = tls_held.size(); index > 0; --index) {
-    if (tls_held[index - 1] == id) {
-      tls_held.erase(tls_held.begin() + static_cast<std::ptrdiff_t>(index - 1));
-      if (tls_held_names.size() >= index) {
-        tls_held_names.erase(tls_held_names.begin() + static_cast<std::ptrdiff_t>(index - 1));
+  for (std::size_t index = tls_held.count; index > 0; --index) {
+    if (tls_held.ids[index - 1] == id) {
+      for (std::size_t next = index; next < tls_held.count; ++next) {
+        tls_held.ids[next - 1] = tls_held.ids[next];
+        tls_held.names[next - 1] = tls_held.names[next];
       }
+      tls_held.count -= 1;
       return;
     }
   }
@@ -190,13 +231,27 @@ void after_release(const void* id) noexcept {
 #endif
 }
 
-std::size_t held_depth() noexcept { return tls_held.size(); }
+std::size_t held_depth() noexcept { return tls_held.count; }
 
 }  // namespace detail
 
-std::size_t violation_count() noexcept { return registry().violations; }
-std::size_t reentrancy_count() noexcept { return registry().reentrancy; }
-std::size_t inversion_count() noexcept { return registry().inversion; }
+std::size_t violation_count() noexcept {
+  Registry& reg = registry();
+  std::lock_guard<std::mutex> guard(reg.mutex);
+  return reg.violations;
+}
+
+std::size_t reentrancy_count() noexcept {
+  Registry& reg = registry();
+  std::lock_guard<std::mutex> guard(reg.mutex);
+  return reg.reentrancy;
+}
+
+std::size_t inversion_count() noexcept {
+  Registry& reg = registry();
+  std::lock_guard<std::mutex> guard(reg.mutex);
+  return reg.inversion;
+}
 
 std::size_t tracked_lock_count() noexcept {
   Registry& reg = registry();

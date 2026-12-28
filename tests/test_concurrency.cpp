@@ -113,7 +113,7 @@ LQF_TEST(concurrency, concurrent_ingest_and_query_keep_the_invariants) {
   LQF_CHECK_EQ(rejected.load(), std::size_t{0});
 
   const FabricStats stats = self.fabric->stats();
-  LQF_CHECK_EQ(stats.observations_accepted, static_cast<u64>(kIngestThreads * kPerThread));
+  LQF_CHECK_EQ(stats.observations_accepted, u64{kIngestThreads * kPerThread});
   LQF_CHECK_EQ(stats.streams, kIngestThreads);
   LQF_CHECK_EQ(locks::violation_count(), std::size_t{0});
 }
@@ -172,7 +172,7 @@ LQF_TEST(concurrency, concurrent_publication_and_compaction_stay_consistent) {
           return;
         }
         const Outcome<IngestOutcome> counter = fabric.value()->ingest(
-            make_counter(link, source, kErrors, static_cast<u64>(index * kPerThread + round),
+            make_counter(link, source, kErrors, u64{index * kPerThread + round},
                          round + 1, observed, Unit::Count));
         if (!counter.ok()) {
           report_failure("counter ingest: " + counter.status().to_text());

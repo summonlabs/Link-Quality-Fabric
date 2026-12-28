@@ -137,7 +137,10 @@ class LQF_API PolicyRegistry {
 
   // Installs a generation recovered from persistence with its original number.
   // A generation that is already present with the same content is a duplicate;
-  // a re-used number with different content is an identity mismatch.
+  // a re-used number with different content is an identity mismatch. The
+  // document the registry was constructed with stands in only until the first
+  // recovered generation arrives: a compacted history starts at the oldest
+  // generation it still retains, not at 1.
   Status restore(const PolicyGenerationRecord& record, const MetricCatalog& catalog,
                  std::size_t max_rules, std::size_t max_bands_per_rule);
 
@@ -154,6 +157,7 @@ class LQF_API PolicyRegistry {
   mutable locks::TrackedMutex mutex_{"policy_registry"};
   std::vector<PolicyGenerationRecord> generations_{};
   std::size_t max_generations_{64};
+  bool initial_only_{true};  // nothing was published or restored yet
 };
 
 }  // namespace lqf

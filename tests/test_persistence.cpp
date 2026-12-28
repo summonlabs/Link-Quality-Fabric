@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,8 +70,9 @@ Outcome<Persisted> open_persisted_with_epoch(const std::string& path, u64 epoch)
 
 std::string read_file(const std::string& path) {
   std::ifstream stream(path, std::ios::binary);
-  std::string content((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-  return content;
+  std::ostringstream content;
+  content << stream.rdbuf();
+  return content.str();
 }
 
 void write_file(const std::string& path, const std::string& content) {
@@ -325,7 +327,6 @@ LQF_TEST(persistence, compaction_preserves_state_and_bounds_growth) {
   const LinkIdentity link(LinkId(std::string("link-k")), LinkGeneration(1));
   const SourceIdentity source(SourceId(std::string("src-k")), SourceIncarnation(1));
 
-  u64 accepted = 0;
   {
     Outcome<Persisted> persisted = open_persisted(path);
     LQF_CHECK_STATUS_OK(persisted.status());
@@ -342,7 +343,6 @@ LQF_TEST(persistence, compaction_preserves_state_and_bounds_growth) {
                        1'700'000'000'000'000'000LL + static_cast<i64>(index) * 1'000'000'000LL,
                        Unit::Count));
       LQF_CHECK(counter.ok());
-      accepted += 2;
     }
     LQF_CHECK_STATUS_OK(persisted.value().fabric->flush());
     const u64 before = file_size(path);

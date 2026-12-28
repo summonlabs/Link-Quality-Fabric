@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstddef>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -39,6 +40,34 @@ namespace lqf::cli {
 namespace {
 
 constexpr u64 kMaxRevisionAttempts = 16;
+
+// The longest pause that still fits the nanosecond clock it is added to.
+constexpr u64 kMaxIntervalMillis = 1'000'000'000'000ULL;
+
+// The revision that follows every one this source has declared for the link.
+Outcome<u64> next_revision(FabricClient& client, const LinkIdentity& link,
+                           const SourceIdentity& source) {
+  Outcome<std::vector<MetricCapabilityView>> views = client.capabilities(link);
+  if (!views.ok()) {
+    return views.status();
+  }
+  u64 newest = 0;
+  const auto consider = [&newest, &source](const std::vector<DeclaredSource>& declared) {
+    for (const DeclaredSource& entry : declared) {
+      if (entry.source == source && entry.revision.value() > newest) {
+        newest = entry.revision.value();
+      }
+    }
+  };
+  for (const MetricCapabilityView& view : views.value()) {
+    consider(view.declared_by);
+    consider(view.declared_unsupported_by);
+  }
+  if (newest == std::numeric_limits<u64>::max()) {
+    return Status::error(StatusCode::Overflow, "the source has no capability revision left");
+  }
+  return newest + 1U;
+}
 
 CommandSpec emit_spec() {
   CommandSpec spec;
@@ -61,8 +90,8 @@ CommandSpec emit_spec() {
 // this command never pretends to have measured anything.
 double synthetic_level(u64 index) {
   static constexpr double kPattern[] = {-6.0, -6.75, -7.5, -8.25, -9.0};
-  constexpr std::size_t kPatternSize = sizeof(kPattern) / sizeof(kPattern[0]);
-  return kPattern[static_cast<std::size_t>(index % static_cast<u64>(kPatternSize))];
+  constexpr u64 kPatternSize = sizeof(kPattern) / sizeof(kPattern[0]);
+  return kPattern[index % kPatternSize];
 }
 
 }  // namespace
@@ -106,6 +135,10 @@ int run_emit(const std::vector<std::string>& argv) {
     Outcome<u64> value = parse_u64_value(*text, "interval");
     if (!value.ok()) {
       return usage_error(spec, value.status().message());
+    }
+    if (value.value() > kMaxIntervalMillis) {
+      return usage_error(spec, "--interval-ms must be at most " +
+                                   text::format_u64(kMaxIntervalMillis));
     }
     interval_millis = value.value();
   }
@@ -154,11 +187,12 @@ int run_emit(const std::vector<std::string>& argv) {
   u64 declared_revision = 0;
   bool duplicate_declaration = false;
   Status declaration_status = Status::success();
+  u64 revision = 1;
   for (u64 attempt = 1; attempt <= kMaxRevisionAttempts; ++attempt) {
-    declaration.revision = CapabilityRevision(attempt);
+    declaration.revision = CapabilityRevision(revision);
     Outcome<CapabilityAck> ack = client.value().declare_capability(declaration);
     if (ack.ok()) {
-      declared_revision = attempt;
+      declared_revision = revision;
       duplicate_declaration = ack.value().duplicate != 0;
       declaration_status = Status::success();
       break;
@@ -171,6 +205,13 @@ int run_emit(const std::vector<std::string>& argv) {
         declaration_status.code() != StatusCode::Fenced) {
       break;
     }
+    // The runtime knows the stored revision. Counting up from one would find it
+    // only while the source has been declared a few times.
+    Outcome<u64> next = next_revision(client.value(), link.value(), source.value());
+    if (!next.ok()) {
+      return report_failure(next.status());
+    }
+    revision = next.value();
   }
   if (declared_revision == 0) {
     return report_failure(declaration_status);

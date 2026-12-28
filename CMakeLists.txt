@@ -33,6 +33,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Windows finds the shared library beside the program that uses it.
+if(WIN32 AND BUILD_SHARED_LIBS AND NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+endif()
+
 find_package(Threads REQUIRED)
 
 include(LinkQualityFabricWarnings)
@@ -80,6 +85,7 @@ set(LQF_SOURCES
 
 add_library(lqf ${LQF_SOURCES})
 add_library(lqf::lqf ALIAS lqf)
+set_target_properties(lqf PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 target_include_directories(lqf
   PUBLIC

@@ -117,10 +117,9 @@ std::string executable_path() {
 }
 
 i64 wall_now_nanos() {
-  return static_cast<i64>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch())
-          .count());
+          .count();
 }
 
 void sleep_millis(int millis) {
@@ -450,6 +449,9 @@ int run_all(const TestOptions& options) {
       continue;
     }
     if (!options.filter.empty() && test.name.find(options.filter) == std::string::npos) {
+      continue;
+    }
+    if (!options.exact.empty() && test.name != options.exact) {
       continue;
     }
     selected.push_back(test);

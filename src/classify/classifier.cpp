@@ -16,37 +16,59 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <map>
-#include <set>
 
 #include "lqf/core/text.hpp"
 
 namespace lqf {
 namespace {
 
+// One reading that may decide the state.
 struct Candidate {
-  EvidenceRef reference{};
-  double value{0.0};
+  double value{0.0};             // what the rule classifies
+  std::optional<double> rate{};  // the rate of a counter, whatever the basis
   AuthorityRank authority{};
   SourceIdentity source{};
+  SequenceNumber sequence{};
+  i64 age_nanos{0};
+  i64 validity_nanos{0};
+  std::size_t evidence_index{0};
 };
 
+// Sources behind a count, each listed once.
+using SourceList = std::vector<SourceIdentity>;
+
+void add_source(SourceList& sources, const SourceIdentity& source) {
+  if (std::find(sources.begin(), sources.end(), source) == sources.end()) {
+    sources.push_back(source);
+  }
+}
+
+void add_sources(SourceList& sources, const SourceList& others) {
+  for (const SourceIdentity& source : others) {
+    add_source(sources, source);
+  }
+}
+
 struct LaneContext {
-  bool has_evidence{false};
   bool has_fresh_reading{false};
-  bool classifiable{false};
+  bool recovered_only{true};
   ReasonList reasons{};
   std::vector<Candidate> candidates{};
   std::vector<EvidenceRef> evidence{};
-  std::vector<Candidate> conflicting{};
   std::optional<double> interval_rate{};
-  ReasonCode counter_reason{ReasonCode::None};
-  CounterEvent counter_event{CounterEvent::Baseline};
-  bool recovered_only{true};
-  std::uint32_t sources_with_evidence{0};
-  std::uint32_t sources_fresh{0};
-  i64 newest_fresh_age{0};
-  bool has_fresh_age{false};
+  SourceList with_evidence{};
+  SourceList fresh{};
+};
+
+// An assessment before its evidence list is cut to the size the caller asked
+// for, with the sources behind the counts so that a roll-up counts each once.
+struct DetailedAssessment {
+  MetricAssessment summary{};
+  SourceList with_evidence{};
+  SourceList fresh{};
+  SourceList conflicting{};
+  LaneDimension deciding_lane{};
+  std::vector<MetricAssessment> conflicts{};  // one per dimension that conflicts
 };
 
 // Evidence received after the instant being evaluated cannot be evidence for
@@ -59,17 +81,51 @@ bool received_after(const EvidenceRecord& record, const ClockReading& now, Fabri
   return record.received.steady_nanos > now.steady_nanos;
 }
 
-const EvidenceRecord* newest_at_or_before(const StreamState& stream, const ClockReading& now,
-                                          FabricEpoch epoch) {
-  if (stream.latest_fed.has_value() && !received_after(*stream.latest_fed, now, epoch)) {
-    return &*stream.latest_fed;
+// The reading a stream stood at, and the one before it. Both follow the order
+// in which the store advances a stream: a late reading with an older sequence
+// is kept as history and never becomes the current one.
+struct StreamPosition {
+  const EvidenceRecord* newest{nullptr};
+  const EvidenceRecord* previous{nullptr};
+  bool live{false};      // the stream still stands at this reading
+  bool previous_is_certain{false};
+};
+
+StreamPosition position_at(const StreamState& stream, const ClockReading& now, FabricEpoch epoch) {
+  StreamPosition position;
+  position.live =
+      stream.latest_fed.has_value() && !received_after(*stream.latest_fed, now, epoch);
+  if (position.live && !is_counter(stream.latest_fed->observation.reading)) {
+    position.newest = &*stream.latest_fed;  // a gauge stands for itself
+    return position;
   }
-  for (auto entry = stream.recent.rbegin(); entry != stream.recent.rend(); ++entry) {
-    if (!received_after(*entry, now, epoch)) {
-      return &*entry;
+  std::size_t previous_index = 0;
+  std::size_t newest_index = 0;
+  std::size_t index = 0;
+  for (const EvidenceRecord& entry : stream.recent) {
+    if (!received_after(entry, now, epoch) &&
+        (position.newest == nullptr ||
+         entry.observation.sequence > position.newest->observation.sequence)) {
+      position.previous = position.newest;
+      previous_index = newest_index;
+      position.newest = &entry;
+      newest_index = index;
     }
+    ++index;
   }
-  return nullptr;
+  // The oldest retained record may itself have been a late one whose
+  // predecessor is gone, so it only counts while nothing was evicted.
+  position.previous_is_certain =
+      position.previous != nullptr && (previous_index > 0 || stream.stats.evicted == 0);
+  if (position.live) {
+    if (position.newest == nullptr ||
+        position.newest->observation.sequence != stream.latest_fed->observation.sequence) {
+      position.previous = nullptr;
+      position.previous_is_certain = false;
+    }
+    position.newest = &*stream.latest_fed;
+  }
+  return position;
 }
 
 CounterObservation counter_observation_of(const EvidenceRecord& record) {
@@ -88,6 +144,43 @@ CounterObservation counter_observation_of(const EvidenceRecord& record) {
   return observation;
 }
 
+struct CounterState {
+  std::optional<CounterDelta> delta{};
+  bool rate_admissible{false};
+  ReasonCode reason{ReasonCode::None};
+};
+
+// The last step of a counter under the policy generation the report names. It
+// is recomputed from the two retained readings, because the stream carries the
+// step as it was judged under the generation that was current at ingest.
+CounterState counter_state_at(const StreamState& stream, const StreamPosition& position,
+                              const CounterContinuityConfig& config) {
+  CounterState state;
+  const bool recompute =
+      position.previous != nullptr && is_counter(position.previous->observation.reading) &&
+      (position.previous_is_certain || !position.live);
+  if (recompute || !position.live) {
+    CounterContinuity continuity;
+    if (recompute) {
+      (void)continuity.observe(counter_observation_of(*position.previous), config);
+    }
+    const CounterStep step = continuity.observe(counter_observation_of(*position.newest), config);
+    state.delta = step.delta;
+    state.rate_admissible = continuity.rate_admissible();
+    state.reason = step.reason;
+    return state;
+  }
+  state.delta = stream.last_delta;
+  state.rate_admissible = stream.rate_admissible;
+  state.reason = stream.last_counter_reason;
+  if (state.delta.has_value()) {
+    state.delta->spans_gap =
+        state.delta->elapsed_nanos <= 0 || state.delta->elapsed_nanos > config.max_gap_nanos;
+    state.rate_admissible = !state.delta->spans_gap;
+  }
+  return state;
+}
+
 i64 validity_for(const PolicyGenerationRecord& policy, const MetricRule* rule, MetricFamily family,
                  const DeclaredSource* declaration) {
   if (rule != nullptr && rule->validity_nanos > 0) {
@@ -99,155 +192,160 @@ i64 validity_for(const PolicyGenerationRecord& policy, const MetricRule* rule, M
   return policy.document.freshness.validity_for(family);
 }
 
+// One stream that has a reading at the evaluated instant.
+struct StreamEvidence {
+  const StreamState* stream{nullptr};
+  const DeclaredSource* declaration{nullptr};
+  StreamPosition position{};
+};
+
 void collect_lane(const ClassifierContext& context, const PolicyGenerationRecord& policy,
                   const LinkIdentity& link, const MetricId& metric, const LaneDimension& lane,
-                  const std::vector<DeclaredSource>& declared, LaneContext& lane_context,
-                  std::size_t max_evidence) {
+                  const std::vector<DeclaredSource>& declared, LaneContext& lane_context) {
   const MetricRule* rule = policy.document.find_rule(metric);
-  const std::vector<const StreamState*> streams = context.store->streams_for(link, metric);
-  std::set<SourceIdentity> declared_sources;
-  for (const DeclaredSource& source : declared) {
-    declared_sources.insert(source.source);
-  }
+  const bool delta_basis = rule != nullptr && rule->basis == MetricBasis::CounterDelta;
 
-  for (const StreamState* stream : streams) {
+  std::vector<StreamEvidence> present;
+  for (const StreamState* stream : context.store->streams_for(link, metric)) {
     if (!(stream->key.lane == lane)) {
       continue;
     }
-    const DeclaredSource* declaration = nullptr;
+    StreamEvidence entry;
+    entry.stream = stream;
     for (const DeclaredSource& source : declared) {
       if (source.source == stream->key.source) {
-        declaration = &source;
+        entry.declaration = &source;
         break;
       }
     }
-    if (declaration == nullptr) {
+    if (entry.declaration == nullptr) {
       continue;  // evidence from a source that withdrew its declaration
     }
-
-    const i64 validity = validity_for(policy, rule, metric.family, declaration);
-
-    const EvidenceRecord* record = newest_at_or_before(*stream, context.now, context.epoch);
-    if (record == nullptr) {
+    entry.position = position_at(*stream, context.now, context.epoch);
+    if (entry.position.newest == nullptr) {
       continue;
     }
-    // When the newest record is in the future of the evaluated instant the
-    // continuity state belongs to a later step, so it is recomputed from the
-    // retained records with the same engine and the same configuration.
-    const bool reconstruct = !stream->latest_fed.has_value() ||
-                             (record != &*stream->latest_fed) || received_after(*record, context.now, context.epoch);
-    lane_context.has_evidence = true;
-    lane_context.sources_with_evidence += 1;
-    if (record->origin == EvidenceOrigin::Live) {
-      lane_context.recovered_only = false;
-    }
+    present.push_back(entry);
+  }
 
-    i64 age = 0;
-    const bool fresh = record_is_fresh(*record, validity, context.now, context.epoch, age);
-    if (fresh) {
-      lane_context.sources_fresh += 1;
-      if (!lane_context.has_fresh_age || age < lane_context.newest_fresh_age) {
-        lane_context.newest_fresh_age = age;
-        lane_context.has_fresh_age = true;
-      }
+  for (std::size_t index = 0; index < present.size(); ++index) {
+    const StreamEvidence& entry = present[index];
+    const EvidenceRecord& record = *entry.position.newest;
+    const SourceIdentity& source = record.observation.source;
+    // A restarted source is one source, not two: what its earlier incarnation
+    // said is history as soon as the new one has spoken. The store lists the
+    // streams of one lane by source, the incarnations of one source in order.
+    const bool superseded = index + 1 < present.size() &&
+                            present[index + 1].stream->key.source.id == source.id;
+    const auto* gauge = as_gauge(record.observation.reading);
+    const auto* counter = as_counter(record.observation.reading);
+
+    i64 validity = validity_for(policy, rule, metric.family, entry.declaration);
+    if (gauge != nullptr && gauge->validity_nanos > 0) {
+      validity = std::min(validity, gauge->validity_nanos);
     }
+    i64 age = 0;
+    const bool fresh = record_is_fresh(record, validity, context.now, context.epoch, age);
 
     EvidenceRef reference;
-    reference.source = record->observation.source;
-    reference.sequence = record->observation.sequence;
-    reference.lane = record->observation.lane;
-    reference.metric = record->observation.metric;
-    reference.observed_at = record->observation.observed_at;
-    reference.received = record->received;
-    reference.origin = record->origin;
-    reference.evidence_class = record->observation.provenance.evidence_class;
-    reference.authority = record->observation.authority;
-    reference.unit = record->observation.unit;
+    reference.source = source;
+    reference.sequence = record.observation.sequence;
+    reference.lane = record.observation.lane;
+    reference.metric = record.observation.metric;
+    reference.observed_at = record.observation.observed_at;
+    reference.received = record.received;
+    reference.origin = record.origin;
+    // A source that declared itself a generator stays one, also when a single
+    // reading leaves the class at its default.
+    reference.evidence_class =
+        record.observation.provenance.evidence_class == EvidenceClass::Real
+            ? entry.declaration->evidence_class
+            : record.observation.provenance.evidence_class;
+    reference.authority = record.observation.authority;
+    reference.unit = record.observation.unit;
     reference.fresh = fresh;
     reference.age_nanos = age;
-    reference.rendered = render_reading(record->observation.reading, record->observation.unit);
-    reference.provenance = record->observation.provenance.origin.empty()
-                               ? record->observation.provenance.producer
-                               : record->observation.provenance.origin;
-
-    if (const auto* gauge = as_gauge(record->observation.reading)) {
+    reference.rendered = render_reading(record.observation.reading, record.observation.unit);
+    reference.provenance = record.observation.provenance.origin.empty()
+                               ? record.observation.provenance.producer
+                               : record.observation.provenance.origin;
+    if (gauge != nullptr) {
       reference.value = gauge->value;
-      lane_context.has_fresh_reading = lane_context.has_fresh_reading || fresh;
-      if (fresh) {
-        Candidate candidate;
-        candidate.value = gauge->value;
-        candidate.authority = record->observation.authority;
-        candidate.source = record->observation.source;
-        candidate.reference = reference;
-        lane_context.candidates.push_back(std::move(candidate));
-      }
-    } else if (const auto* counter = as_counter(record->observation.reading)) {
+    }
+    if (counter != nullptr) {
+      reference.counter_reading = counter->value;
+    }
+    if (superseded) {
+      add_reason(lane_context.reasons, ReasonCode::FencedIncarnation);
+      lane_context.evidence.push_back(std::move(reference));
+      continue;
+    }
+
+    add_source(lane_context.with_evidence, source);
+    if (record.origin == EvidenceOrigin::Live) {
+      lane_context.recovered_only = false;
+    }
+    if (fresh) {
       // The reading itself is fresh evidence even when no rate can be derived
       // from it: that distinction is what separates INCOMPLETE from STALE.
-      lane_context.has_fresh_reading = lane_context.has_fresh_reading || fresh;
-      reference.counter_reading = counter->value;
-      std::optional<CounterDelta> delta = stream->last_delta;
-      bool rate_admissible = stream->rate_admissible;
-      CounterEvent counter_event = stream->last_counter_event;
-      ReasonCode counter_reason = stream->last_counter_reason;
-      if (reconstruct) {
-        CounterContinuity continuity;
-        CounterStep step;
-        const CounterContinuityConfig config =
-            counter_config_for(policy.document, stream->key.metric);
-        for (const EvidenceRecord& candidate : stream->recent) {
-          if (received_after(candidate, context.now, context.epoch)) {
-            continue;
-          }
-          if (is_counter(candidate.observation.reading)) {
-            step = continuity.observe(counter_observation_of(candidate), config);
-          }
-        }
-        delta = step.delta;
-        rate_admissible = continuity.rate_admissible();
-        counter_event = step.event;
-        counter_reason = step.reason;
-      }
-      lane_context.counter_event = counter_event;
-      lane_context.counter_reason = counter_reason;
-      if (delta.has_value()) {
+      add_source(lane_context.fresh, source);
+      lane_context.has_fresh_reading = true;
+    }
+
+    Candidate candidate;
+    candidate.authority = record.observation.authority;
+    candidate.source = source;
+    candidate.sequence = record.observation.sequence;
+    candidate.age_nanos = age;
+    candidate.validity_nanos = validity;
+    candidate.evidence_index = lane_context.evidence.size();
+    bool usable = false;
+
+    if (gauge != nullptr) {
+      candidate.value = gauge->value;
+      usable = fresh;
+    } else if (counter != nullptr) {
+      CounterContinuityConfig config = counter_config_for(policy.document, metric);
+      config.declared_width = entry.declaration->counter_width;
+      const CounterState state = counter_state_at(*entry.stream, entry.position, config);
+      if (state.delta.has_value()) {
+        const CounterDelta& delta = *state.delta;
         reference.delta = delta;
-        const std::optional<double> rate =
-            delta->rate_per_second(policy.document.freshness.min_rate_interval_nanos);
-        const bool interval_inside_validity = delta->elapsed_nanos <= validity;
-        if (rate.has_value() && rate_admissible && fresh && interval_inside_validity) {
-          reference.value = *rate;
-          lane_context.has_fresh_reading = true;
-          Candidate candidate;
-          candidate.value = *rate;
-          candidate.authority = record->observation.authority;
-          candidate.source = record->observation.source;
-          candidate.reference = reference;
-          lane_context.candidates.push_back(std::move(candidate));
-        } else if (rate.has_value()) {
-          lane_context.interval_rate = *rate;
-          add_reason(lane_context.reasons, rate_admissible ? ReasonCode::PartiallyFreshEvidence
-                                                          : ReasonCode::ContinuityGapExceeded);
+        if (delta.from_wrap) {
+          add_reason(lane_context.reasons, ReasonCode::CounterWrapInferred);
+        }
+        candidate.rate = delta.rate_per_second(policy.document.freshness.min_rate_interval_nanos);
+        const bool measurable = delta_basis ? delta.elapsed_nanos > 0 : candidate.rate.has_value();
+        if (measurable && state.rate_admissible && fresh && delta.elapsed_nanos <= validity) {
+          candidate.value = delta_basis ? static_cast<double>(delta.delta) : *candidate.rate;
+          reference.value = candidate.value;
+          usable = true;
+        } else {
+          if (candidate.rate.has_value()) {
+            lane_context.interval_rate = candidate.rate;
+          }
+          if (!measurable) {
+            add_reason(lane_context.reasons, ReasonCode::RateIntervalTooShort);
+          } else if (!state.rate_admissible) {
+            add_reason(lane_context.reasons, ReasonCode::ContinuityGapExceeded);
+          } else if (fresh) {
+            add_reason(lane_context.reasons, ReasonCode::PartiallyFreshEvidence);
+          }
         }
       } else {
-        add_reason(lane_context.reasons, counter_reason);
+        add_reason(lane_context.reasons, state.reason);
       }
     }
-    if (lane_context.evidence.size() < max_evidence) {
-      lane_context.evidence.push_back(std::move(reference));
+    if (usable) {
+      lane_context.candidates.push_back(candidate);
     }
+    lane_context.evidence.push_back(std::move(reference));
   }
 }
 
-ReasonCode counter_incomplete_reason(const LaneContext& lane_context) {
-  if (lane_context.counter_reason != ReasonCode::None) {
-    return lane_context.counter_reason;
-  }
-  return ReasonCode::CounterBaselineOnly;
-}
-
-ConfidenceLevel confidence_for(QualityState state, std::size_t distinct_sources, i64 age,
-                               bool has_age, i64 validity) {
+// Confidence in a state that was rolled up from several parts: never more than
+// its weakest part, `none` only for a state that asserts nothing.
+ConfidenceLevel settled_confidence(QualityState state, ConfidenceLevel weakest) {
   switch (state) {
     case QualityState::Unknown:
     case QualityState::Unsupported:
@@ -259,83 +357,91 @@ ConfidenceLevel confidence_for(QualityState state, std::size_t distinct_sources,
     default:
       break;
   }
-  if (distinct_sources >= 2) {
-    return ConfidenceLevel::High;
-  }
-  if (!has_age || validity <= 0) {
-    return ConfidenceLevel::Medium;
-  }
-  return age * 2 <= validity ? ConfidenceLevel::Medium : ConfidenceLevel::Low;
+  return std::max(weakest, ConfidenceLevel::Low);
 }
 
-MetricAssessment assess_lane(const ClassifierContext& context, const PolicyGenerationRecord& policy,
-                             const LinkIdentity& link, const MetricId& metric,
-                             const LaneDimension& lane, const MetricCapabilityView& view,
-                             const QualityQuery& query) {
-  MetricAssessment assessment;
+// Confidence in a classified state: agreement of distinct sources first, then
+// the margin of the freshest reading that decided it.
+ConfidenceLevel confidence_for(const std::vector<Candidate>& winners) {
+  const Candidate* freshest = &winners.front();
+  for (const Candidate& candidate : winners) {
+    if (!(candidate.source.id == winners.front().source.id)) {
+      return ConfidenceLevel::High;
+    }
+    if (candidate.age_nanos < freshest->age_nanos) {
+      freshest = &candidate;
+    }
+  }
+  return freshest->age_nanos <= freshest->validity_nanos / 2 ? ConfidenceLevel::Medium
+                                                             : ConfidenceLevel::Low;
+}
+
+DetailedAssessment assess_lane(const ClassifierContext& context,
+                               const PolicyGenerationRecord& policy, const LinkIdentity& link,
+                               const MetricId& metric, const LaneDimension& lane,
+                               const MetricCapabilityView& view) {
+  DetailedAssessment detail;
+  detail.deciding_lane = lane;
+  MetricAssessment& assessment = detail.summary;
   assessment.metric = metric;
   assessment.lane = lane;
   assessment.capability_declared = view.supported();
-  assessment.sources_declared = static_cast<std::uint32_t>(view.declared_by.size());
-
-  const MetricRule* rule = policy.document.find_rule(metric);
-  const i64 validity =
-      validity_for(policy, rule, metric.family,
-                   view.declared_by.empty() ? nullptr : &view.declared_by.front());
+  SourceList declared;
+  for (const DeclaredSource& source : view.declared_by) {
+    add_source(declared, source.source);
+  }
+  assessment.sources_declared = static_cast<std::uint32_t>(declared.size());
 
   if (!view.supported()) {
     assessment.state = QualityState::Unsupported;
     assessment.confidence = ConfidenceLevel::None;
     add_reason(assessment.reasons, view.explicitly_unsupported() ? ReasonCode::DeclaredUnsupported
                                                                  : ReasonCode::MetricNotDeclared);
-    return assessment;
+    return detail;
   }
 
   LaneContext lane_context;
-  collect_lane(context, policy, link, metric, lane, view.declared_by, lane_context,
-               query.max_evidence_per_metric);
-
-  assessment.sources_with_evidence = lane_context.sources_with_evidence;
-  assessment.sources_fresh = lane_context.sources_fresh;
-  assessment.evidence = lane_context.evidence;
+  collect_lane(context, policy, link, metric, lane, view.declared_by, lane_context);
+  assessment.sources_with_evidence =
+      static_cast<std::uint32_t>(lane_context.with_evidence.size());
+  assessment.sources_fresh = static_cast<std::uint32_t>(lane_context.fresh.size());
+  assessment.evidence = std::move(lane_context.evidence);
+  assessment.reasons = std::move(lane_context.reasons);
   assessment.interval_rate_per_second = lane_context.interval_rate;
-  for (const ReasonCode reason : lane_context.reasons) {
-    add_reason(assessment.reasons, reason);
-  }
+  detail.with_evidence = std::move(lane_context.with_evidence);
+  detail.fresh = std::move(lane_context.fresh);
 
-  if (!lane_context.has_evidence) {
+  if (detail.with_evidence.empty()) {
     assessment.state = QualityState::Unknown;
     assessment.confidence = ConfidenceLevel::None;
     add_reason(assessment.reasons, ReasonCode::NoEvidence);
-    return assessment;
+    return detail;
   }
 
   if (lane_context.candidates.empty()) {
+    assessment.confidence = ConfidenceLevel::Low;
     if (!lane_context.has_fresh_reading) {
       assessment.state = QualityState::Stale;
-      assessment.confidence = ConfidenceLevel::Low;
       add_reason(assessment.reasons, lane_context.recovered_only
                                          ? ReasonCode::RecoveredEvidenceOnly
                                          : ReasonCode::EvidenceExpired);
-      return assessment;
+      return detail;
     }
+    // Every counter that could not support a rate has named its reason.
     assessment.state = QualityState::Incomplete;
-    assessment.confidence = ConfidenceLevel::Low;
-    add_reason(assessment.reasons, counter_incomplete_reason(lane_context));
-    return assessment;
+    return detail;
   }
 
   // Strictly greater authority wins outright; equal authority must agree.
   AuthorityRank best{};
   for (const Candidate& candidate : lane_context.candidates) {
-    if (candidate.authority > best) {
-      best = candidate.authority;
-    }
+    best = std::max(best, candidate.authority);
   }
   std::vector<Candidate> winners;
   for (const Candidate& candidate : lane_context.candidates) {
     if (candidate.authority == best) {
       winners.push_back(candidate);
+      assessment.evidence[candidate.evidence_index].used = true;
     } else {
       add_reason(assessment.reasons, ReasonCode::LowerAuthorityIgnored);
     }
@@ -344,9 +450,10 @@ MetricAssessment assess_lane(const ClassifierContext& context, const PolicyGener
     if (!(lhs.source == rhs.source)) {
       return lhs.source < rhs.source;
     }
-    return lhs.reference.sequence < rhs.reference.sequence;
+    return lhs.sequence < rhs.sequence;
   });
 
+  const MetricRule* rule = policy.document.find_rule(metric);
   const double tolerance = rule != nullptr ? rule->conflict_tolerance : 0.0;
   double lowest = winners.front().value;
   double highest = winners.front().value;
@@ -360,135 +467,155 @@ MetricAssessment assess_lane(const ClassifierContext& context, const PolicyGener
   }
   assessment.disagreement = spread;
 
-  std::set<SourceIdentity> distinct;
-  for (const Candidate& candidate : winners) {
-    distinct.insert(candidate.source);
-  }
-
   if (winners.size() >= 2 && !(spread <= tolerance)) {
     assessment.state = QualityState::Conflicting;
     assessment.confidence = ConfidenceLevel::Low;
-    assessment.sources_conflicting = static_cast<std::uint32_t>(winners.size());
+    for (const Candidate& candidate : winners) {
+      add_source(detail.conflicting, candidate.source);
+    }
+    assessment.sources_conflicting = static_cast<std::uint32_t>(detail.conflicting.size());
     add_reason(assessment.reasons, ReasonCode::EqualAuthorityDisagreement);
-    return assessment;
+    detail.conflicts.push_back(assessment);
+    return detail;
   }
 
   if (rule == nullptr) {
     assessment.state = QualityState::Unknown;
     assessment.confidence = ConfidenceLevel::None;
     add_reason(assessment.reasons, ReasonCode::NoRuleForMetric);
-    return assessment;
+    return detail;
   }
 
   const double value = winners.front().value;
   assessment.value = value;
-  if (metric.family == MetricFamily::ErrorCounter || rule->basis != MetricBasis::GaugeValue) {
-    assessment.rate_per_second = value;
-  }
+  assessment.rate_per_second = winners.front().rate;
   const ThresholdBand* band = rule->classify(value);
   if (band == nullptr) {
     assessment.state = QualityState::Unknown;
     assessment.confidence = ConfidenceLevel::None;
-    return assessment;
+    return detail;
   }
   assessment.state = band->state;
   assessment.rules.push_back(band->id);
   add_reason(assessment.reasons, ReasonCode::BandMatched);
-  assessment.confidence = confidence_for(assessment.state, distinct.size(),
-                                         lane_context.newest_fresh_age,
-                                         lane_context.has_fresh_age, validity);
-  return assessment;
+  assessment.confidence = settled_confidence(assessment.state, confidence_for(winners));
+  return detail;
 }
 
-MetricAssessment aggregate_lanes(const ClassifierContext& context,
-                                 const PolicyGenerationRecord& policy, const LinkIdentity& link,
-                                 const MetricId& metric, const MetricCapabilityView& view,
-                                 const std::vector<LaneId>& lanes, const QualityQuery& query) {
-  MetricAssessment aggregate;
-  aggregate.metric = metric;
-  aggregate.lane = LaneDimension::aggregate_dimension();
-  aggregate.capability_declared = view.supported();
-
-  std::vector<MetricAssessment> per_lane;
+DetailedAssessment aggregate_lanes(const ClassifierContext& context,
+                                   const PolicyGenerationRecord& policy, const LinkIdentity& link,
+                                   const MetricId& metric, const MetricCapabilityView& view,
+                                   const std::vector<LaneId>& lanes) {
+  std::vector<DetailedAssessment> parts;
   for (const LaneId& lane : lanes) {
-    per_lane.push_back(assess_lane(context, policy, link, metric, LaneDimension(lane), view, query));
+    parts.push_back(assess_lane(context, policy, link, metric, LaneDimension(lane), view));
   }
-  if (per_lane.empty()) {
-    return assess_lane(context, policy, link, metric, LaneDimension::aggregate_dimension(), view,
-                       query);
+  // A link-wide reading of the same metric belongs into the roll-up as well.
+  DetailedAssessment whole =
+      assess_lane(context, policy, link, metric, LaneDimension::aggregate_dimension(), view);
+  if (parts.empty() || !whole.with_evidence.empty()) {
+    parts.push_back(std::move(whole));
   }
 
   const SeverityTable& severity = policy.document.aggregation.severity;
-  QualityState worst = per_lane.front().state;
-  const MetricAssessment* worst_assessment = &per_lane.front();
-  for (const MetricAssessment& assessment : per_lane) {
-    if (severity.of(assessment.state) > severity.of(worst)) {
-      worst = assessment.state;
-      worst_assessment = &assessment;
+  const DetailedAssessment* worst = &parts.front();
+  for (const DetailedAssessment& part : parts) {
+    if (severity.of(part.summary.state) > severity.of(worst->summary.state)) {
+      worst = &part;
     }
   }
-  aggregate.state = worst;
-  aggregate.confidence = worst_assessment->confidence;
-  aggregate.value = worst_assessment->value;
-  aggregate.rate_per_second = worst_assessment->rate_per_second;
-  aggregate.interval_rate_per_second = worst_assessment->interval_rate_per_second;
-  aggregate.rules = worst_assessment->rules;
-  for (const MetricAssessment& assessment : per_lane) {
-    for (const ReasonCode reason : assessment.reasons) {
+
+  DetailedAssessment detail;
+  detail.deciding_lane = worst->summary.lane;
+  MetricAssessment& aggregate = detail.summary;
+  aggregate.metric = metric;
+  aggregate.lane = LaneDimension::aggregate_dimension();
+  aggregate.capability_declared = view.supported();
+  aggregate.state = worst->summary.state;
+  aggregate.value = worst->summary.value;
+  aggregate.rate_per_second = worst->summary.rate_per_second;
+  aggregate.interval_rate_per_second = worst->summary.interval_rate_per_second;
+  aggregate.disagreement = worst->summary.disagreement;
+  aggregate.rules = worst->summary.rules;
+  aggregate.sources_declared = worst->summary.sources_declared;
+  ConfidenceLevel weakest = worst->summary.confidence;
+  for (const DetailedAssessment& part : parts) {
+    for (const ReasonCode reason : part.summary.reasons) {
       add_reason(aggregate.reasons, reason);
     }
-    aggregate.sources_declared = std::max(aggregate.sources_declared, assessment.sources_declared);
-    aggregate.sources_with_evidence += assessment.sources_with_evidence;
-    aggregate.sources_fresh += assessment.sources_fresh;
-    aggregate.sources_conflicting += assessment.sources_conflicting;
-    if (assessment.confidence < aggregate.confidence) {
-      aggregate.confidence = assessment.confidence;
-    }
-    if (assessment.state == QualityState::Conflicting) {
-      add_reason(aggregate.reasons, ReasonCode::EqualAuthorityDisagreement);
-    }
-    if (assessment.state == QualityState::Unsupported ||
-        assessment.state == QualityState::Unknown) {
-      aggregate.missing_lanes.push_back(assessment.lane.value());
+    add_sources(detail.with_evidence, part.with_evidence);
+    add_sources(detail.fresh, part.fresh);
+    add_sources(detail.conflicting, part.conflicting);
+    detail.conflicts.insert(detail.conflicts.end(), part.conflicts.begin(), part.conflicts.end());
+    weakest = std::min(weakest, part.summary.confidence);
+    if (!part.summary.lane.is_aggregate() && part.fresh.empty()) {
+      aggregate.missing_lanes.push_back(part.summary.lane.value());
       add_reason(aggregate.reasons, ReasonCode::MissingLanes);
     }
-    for (const EvidenceRef& reference : assessment.evidence) {
-      if (aggregate.evidence.size() < query.max_evidence_per_metric) {
-        aggregate.evidence.push_back(reference);
-      }
-    }
+    aggregate.evidence.insert(aggregate.evidence.end(), part.summary.evidence.begin(),
+                              part.summary.evidence.end());
   }
-  // An aggregate that hides an unmeasured lane would be a false roll-up.
-  if (!aggregate.missing_lanes.empty()) {
+  // One source that reports eight lanes is one source.
+  aggregate.sources_with_evidence = static_cast<std::uint32_t>(detail.with_evidence.size());
+  aggregate.sources_fresh = static_cast<std::uint32_t>(detail.fresh.size());
+  aggregate.sources_conflicting = static_cast<std::uint32_t>(detail.conflicting.size());
+  // An aggregate that hides an unmeasured lane would be a false roll-up. When no
+  // lane was ever measured there is nothing to be incomplete about: that metric
+  // is unknown.
+  if (!aggregate.missing_lanes.empty() && !detail.with_evidence.empty()) {
     const QualityState with_missing = severity.worst(aggregate.state, QualityState::Incomplete);
     if (with_missing != aggregate.state) {
       add_reason(aggregate.reasons, ReasonCode::LaneCoveragePartial);
     }
     aggregate.state = with_missing;
   }
-  return aggregate;
+  aggregate.confidence = settled_confidence(aggregate.state, weakest);
+  return detail;
 }
 
 std::vector<MetricId> resolve_metrics(const QualityQuery& query,
                                       const std::vector<MetricCapabilityView>& views) {
-  std::vector<MetricId> metrics;
-  if (!query.metrics.empty()) {
-    metrics = query.metrics;
-    if (metrics.size() > query.max_metrics) {
-      metrics.resize(query.max_metrics);
-    }
-    std::sort(metrics.begin(), metrics.end());
-    metrics.erase(std::unique(metrics.begin(), metrics.end()), metrics.end());
-  } else {
+  std::vector<MetricId> metrics = query.metrics;
+  if (metrics.empty()) {
     for (const MetricCapabilityView& view : views) {
       metrics.push_back(view.metric);
-      if (metrics.size() >= query.max_metrics) {
-        break;
-      }
     }
   }
   std::sort(metrics.begin(), metrics.end());
+  metrics.erase(std::unique(metrics.begin(), metrics.end()), metrics.end());
   return metrics;
+}
+
+// Cuts an evidence list to its bound. What decided the state stays first in
+// line, so a long list can never hide the readings behind the conclusion.
+bool limit_evidence(std::vector<EvidenceRef>& evidence, std::size_t limit,
+                    const LaneDimension& deciding_lane) {
+  if (evidence.size() <= limit) {
+    return false;
+  }
+  const auto priority = [&deciding_lane](const EvidenceRef& reference) {
+    if (reference.used) {
+      return reference.lane == deciding_lane ? 0 : 1;
+    }
+    return reference.fresh ? 2 : 3;
+  };
+  std::vector<std::size_t> order(evidence.size());
+  for (std::size_t index = 0; index < order.size(); ++index) {
+    order[index] = index;
+  }
+  std::stable_sort(order.begin(), order.end(),
+                   [&evidence, &priority](std::size_t lhs, std::size_t rhs) {
+                     return priority(evidence[lhs]) < priority(evidence[rhs]);
+                   });
+  order.resize(limit);
+  std::sort(order.begin(), order.end());
+  std::vector<EvidenceRef> kept;
+  kept.reserve(limit);
+  for (const std::size_t index : order) {
+    kept.push_back(std::move(evidence[index]));
+  }
+  evidence = std::move(kept);
+  return true;
 }
 
 const MetricCapabilityView* find_view(const std::vector<MetricCapabilityView>& views,
@@ -528,10 +655,14 @@ bool record_is_fresh(const EvidenceRecord& record, i64 validity_nanos, const Clo
   return age_nanos <= validity_nanos;
 }
 
-LinkQualityReport classify_link(const ClassifierContext& context, const QualityQuery& query) {
+namespace {
+
+// The report over every resolved metric. The assessments are returned next to
+// it with their complete evidence; the callers cut them to the asked size.
+LinkQualityReport derive_link(const ClassifierContext& context, const QualityQuery& query,
+                              std::vector<DetailedAssessment>& details) {
   LinkQualityReport report;
   report.link = query.link;
-  report.policy = context.policy->stamp;
   report.epoch = context.epoch;
   report.generated_wall_nanos = context.now.wall_nanos;
   report.generated_steady_nanos = context.now.steady_nanos;
@@ -542,6 +673,7 @@ LinkQualityReport classify_link(const ClassifierContext& context, const QualityQ
     add_reason(report.reasons, ReasonCode::NoSourcesForLink);
     return report;
   }
+  report.policy = context.policy->stamp;
 
   const LinkState* link_state = context.links->find(query.link);
   report.link_registered = link_state != nullptr;
@@ -553,17 +685,10 @@ LinkQualityReport classify_link(const ClassifierContext& context, const QualityQ
 
   const std::vector<MetricCapabilityView> views = context.capabilities->view_for_link(query.link);
   const std::vector<MetricId> metrics = resolve_metrics(query, views);
-
   if (views.empty()) {
     report.overall = QualityState::Unsupported;
     report.confidence = ConfidenceLevel::None;
     add_reason(report.reasons, ReasonCode::NoSourcesForLink);
-    return report;
-  }
-  if (metrics.empty()) {
-    report.overall = QualityState::Unsupported;
-    report.confidence = ConfidenceLevel::None;
-    add_reason(report.reasons, ReasonCode::MetricNotDeclared);
     return report;
   }
 
@@ -579,48 +704,45 @@ LinkQualityReport classify_link(const ClassifierContext& context, const QualityQ
         standalone.declared_unsupported_by.push_back(DeclaredSource{});
       }
     }
-
-    if (query.lane.has_value() && !query.lane->is_aggregate()) {
-      report.metrics.push_back(
-          assess_lane(context, *context.policy, query.link, metric, *query.lane, *view, query));
-      continue;
-    }
-
-    std::vector<LaneId> lanes;
     u32 declared_lanes = 0;
     for (const DeclaredSource& source : view->declared_by) {
       if (source.lanes_declared) {
         declared_lanes = std::max(declared_lanes, source.lane_count);
       }
     }
+    if (query.lane.has_value() && !query.lane->is_aggregate()) {
+      details.push_back(
+          assess_lane(context, *context.policy, query.link, metric, *query.lane, *view));
+      if (view->supported() && query.lane->value().value() >= declared_lanes) {
+        add_reason(details.back().summary.reasons, declared_lanes == 0
+                                                       ? ReasonCode::LaneNotDeclared
+                                                       : ReasonCode::LaneOutOfRange);
+      }
+      continue;
+    }
+    std::vector<LaneId> lanes;
     for (u32 lane = 0; lane < declared_lanes; ++lane) {
       lanes.push_back(LaneId(lane));
     }
     if (lanes.empty()) {
-      report.metrics.push_back(assess_lane(context, *context.policy, query.link, metric,
-                                           LaneDimension::aggregate_dimension(), *view, query));
+      details.push_back(assess_lane(context, *context.policy, query.link, metric,
+                                    LaneDimension::aggregate_dimension(), *view));
     } else {
-      report.metrics.push_back(
-          aggregate_lanes(context, *context.policy, query.link, metric, *view, lanes, query));
+      details.push_back(
+          aggregate_lanes(context, *context.policy, query.link, metric, *view, lanes));
     }
   }
 
   const SeverityTable& severity = context.policy->document.aggregation.severity;
   QualityState overall = QualityState::Unknown;
   bool first = true;
-  ConfidenceLevel confidence = ConfidenceLevel::High;
+  ConfidenceLevel weakest = ConfidenceLevel::High;
   bool any_conflict = false;
-  for (const MetricAssessment& assessment : report.metrics) {
-    if (first) {
-      overall = assessment.state;
-      confidence = assessment.confidence;
-      first = false;
-    } else {
-      overall = severity.worst(overall, assessment.state);
-      if (assessment.confidence < confidence) {
-        confidence = assessment.confidence;
-      }
-    }
+  for (const DetailedAssessment& detail : details) {
+    const MetricAssessment& assessment = detail.summary;
+    overall = first ? assessment.state : severity.worst(overall, assessment.state);
+    first = false;
+    weakest = std::min(weakest, assessment.confidence);
     if (assessment.state == QualityState::Conflicting) {
       any_conflict = true;
     }
@@ -629,42 +751,63 @@ LinkQualityReport classify_link(const ClassifierContext& context, const QualityQ
     }
     report.evidence_considered += assessment.evidence.size();
     for (const EvidenceRef& reference : assessment.evidence) {
+      report.evidence_present = true;
       if (reference.fresh) {
         report.evidence_fresh += 1;
       }
       if (reference.origin == EvidenceOrigin::Recovered) {
         report.evidence_recovered += 1;
       }
-      if (reference.origin == EvidenceOrigin::Live && !reference.fresh) {
-        report.evidence_present = true;
-      }
-      if (reference.origin == EvidenceOrigin::Live) {
-        report.evidence_present = true;
-      }
     }
   }
   if (any_conflict && context.policy->document.aggregation.conflicting_dominates) {
     overall = QualityState::Conflicting;
-    confidence = ConfidenceLevel::Low;
-    add_reason(report.reasons, ReasonCode::EqualAuthorityDisagreement);
   }
   report.overall = overall;
-  report.confidence = first ? ConfidenceLevel::None : confidence;
-  if (first) {
-    add_reason(report.reasons, ReasonCode::NoEvidence);
+  report.confidence = settled_confidence(overall, weakest);
+  return report;
+}
+
+}  // namespace
+
+LinkQualityReport classify_link(const ClassifierContext& context, const QualityQuery& query) {
+  std::vector<DetailedAssessment> details;
+  LinkQualityReport report = derive_link(context, query, details);
+  if (details.empty()) {
+    return report;
+  }
+  // The roll-up above covers every metric. The lists below are bounded by the
+  // query and by the configured limits, and a cut list says so.
+  const std::size_t max_metrics =
+      std::min(query.max_metrics, context.limits->max_metrics_per_query);
+  const std::size_t max_evidence =
+      std::min(query.max_evidence_per_metric, context.limits->max_evidence_per_metric);
+  if (details.size() > max_metrics) {
+    details.resize(max_metrics);
+    report.truncated = true;
+  }
+  report.metrics.reserve(details.size());
+  for (DetailedAssessment& detail : details) {
+    if (!query.include_evidence) {
+      detail.summary.evidence.clear();
+    } else if (limit_evidence(detail.summary.evidence, max_evidence, detail.deciding_lane)) {
+      report.truncated = true;
+    }
+    report.metrics.push_back(std::move(detail.summary));
   }
   return report;
 }
 
 InspectionReport inspect_fabric(const ClassifierContext& context, const InspectionFilter& filter) {
   InspectionReport report;
-  report.policy = context.policy->stamp;
   report.epoch = context.epoch;
   report.generated_wall_nanos = context.now.wall_nanos;
-
   if (!context.validate().ok()) {
     return report;
   }
+  report.policy = context.policy->stamp;
+  const std::size_t max_entries =
+      std::min(filter.max_entries, context.limits->max_inspection_entries);
 
   std::vector<LinkIdentity> links;
   for (const LinkState& state : context.links->snapshot()) {
@@ -674,22 +817,24 @@ InspectionReport inspect_fabric(const ClassifierContext& context, const Inspecti
     links.push_back(state.identity);
   }
   std::sort(links.begin(), links.end());
-  report.links_inspected = links.size();
-  if (links.size() > filter.max_entries) {
-    report.entries_dropped += links.size() - filter.max_entries;
-    links.resize(filter.max_entries);
+  if (links.size() > max_entries) {
+    report.entries_dropped += links.size() - max_entries;
+    links.resize(max_entries);
     report.truncated = true;
   }
+  report.links_inspected = links.size();
+  const auto drop_entry = [&report]() {
+    report.entries_dropped += 1;
+    report.truncated = true;
+  };
 
   for (const LinkIdentity& link : links) {
     QualityQuery query;
     query.link = link;
-    query.include_evidence = true;
-    query.max_metrics = context.limits->max_metrics_per_query;
-    query.max_evidence_per_metric = context.limits->max_evidence_per_metric;
-    LinkQualityReport quality = classify_link(context, query);
-
-    for (const MetricAssessment& assessment : quality.metrics) {
+    std::vector<DetailedAssessment> details;
+    (void)derive_link(context, query, details);
+    for (const DetailedAssessment& detail : details) {
+      const MetricAssessment& assessment = detail.summary;
       if (filter.metric.has_value() && !(assessment.metric == *filter.metric)) {
         continue;
       }
@@ -700,65 +845,72 @@ InspectionReport inspect_fabric(const ClassifierContext& context, const Inspecti
       freshness.declared_sources = assessment.sources_declared;
       freshness.fresh_sources = assessment.sources_fresh;
       freshness.has_fresh_evidence = assessment.sources_fresh > 0;
-      freshness.newest_age_nanos = 0;
+      SourceList stale_sources;
+      SourceList recovered_sources;
+      bool has_age = false;
+      bool age_is_fresh = false;
       for (const EvidenceRef& reference : assessment.evidence) {
-        if (reference.fresh) {
-          freshness.newest_age_nanos =
-              freshness.has_fresh_evidence
-                  ? std::min(freshness.newest_age_nanos, reference.age_nanos)
-                  : reference.age_nanos;
+        // The newest age is that of the freshest reading; an expired one only
+        // speaks for a metric that has nothing fresh.
+        if (!has_age || (reference.fresh && !age_is_fresh) ||
+            (reference.fresh == age_is_fresh &&
+             reference.age_nanos < freshness.newest_age_nanos)) {
+          freshness.newest_age_nanos = reference.age_nanos;
+          age_is_fresh = reference.fresh;
+          has_age = true;
         }
-        if (reference.origin == EvidenceOrigin::Recovered) {
-          freshness.recovered_sources += 1;
+        if (reference.fresh) {
           continue;
         }
-        if (!reference.fresh) {
-          freshness.stale_sources += 1;
-          if (report.stale.size() < filter.max_entries) {
-            StaleEntry entry;
-            entry.link = link;
-            entry.metric = assessment.metric;
-            entry.lane = assessment.lane;
-            entry.source = reference.source;
-            entry.origin = reference.origin;
-            entry.age_nanos = reference.age_nanos;
-            entry.received = reference.received;
-            entry.reason = reference.origin == EvidenceOrigin::Recovered
-                               ? ReasonCode::RecoveredEvidenceOnly
-                               : ReasonCode::EvidenceExpired;
-            report.stale.push_back(std::move(entry));
-          } else {
-            report.entries_dropped += 1;
+        const bool recovered = reference.origin == EvidenceOrigin::Recovered;
+        add_source(recovered ? recovered_sources : stale_sources, reference.source);
+        if (report.stale.size() >= max_entries) {
+          drop_entry();
+          continue;
+        }
+        StaleEntry entry;
+        entry.link = link;
+        entry.metric = assessment.metric;
+        entry.lane = reference.lane;
+        entry.source = reference.source;
+        entry.origin = reference.origin;
+        entry.age_nanos = reference.age_nanos;
+        entry.received = reference.received;
+        entry.reason =
+            recovered ? ReasonCode::RecoveredEvidenceOnly : ReasonCode::EvidenceExpired;
+        report.stale.push_back(std::move(entry));
+      }
+      freshness.stale_sources = static_cast<std::uint32_t>(stale_sources.size());
+      freshness.recovered_sources = static_cast<std::uint32_t>(recovered_sources.size());
+
+      const MetricRule* rule = context.policy->document.find_rule(assessment.metric);
+      for (const MetricAssessment& conflict : detail.conflicts) {
+        if (report.conflicts.size() >= max_entries) {
+          drop_entry();
+          continue;
+        }
+        ConflictEntry entry;
+        entry.link = link;
+        entry.metric = conflict.metric;
+        entry.lane = conflict.lane;
+        entry.spread = conflict.disagreement.value_or(0.0);
+        entry.tolerance = rule != nullptr ? rule->conflict_tolerance : 0.0;
+        for (const EvidenceRef& reference : conflict.evidence) {
+          if (!reference.used) {
+            continue;  // ignored or expired readings claim nothing here
+          }
+          if (entry.claimants.size() >= filter.max_claimants_per_conflict) {
             report.truncated = true;
+            break;
           }
+          entry.claimants.push_back(reference);
         }
+        report.conflicts.push_back(std::move(entry));
       }
-      if (assessment.state == QualityState::Conflicting) {
-        if (report.conflicts.size() < filter.max_entries) {
-          ConflictEntry entry;
-          entry.link = link;
-          entry.metric = assessment.metric;
-          entry.lane = assessment.lane;
-          entry.spread = assessment.disagreement.value_or(0.0);
-          const MetricRule* rule = context.policy->document.find_rule(assessment.metric);
-          entry.tolerance = rule != nullptr ? rule->conflict_tolerance : 0.0;
-          for (const EvidenceRef& reference : assessment.evidence) {
-            if (entry.claimants.size() >= filter.max_claimants_per_conflict) {
-              break;
-            }
-            entry.claimants.push_back(reference);
-          }
-          report.conflicts.push_back(std::move(entry));
-        } else {
-          report.entries_dropped += 1;
-          report.truncated = true;
-        }
-      }
-      if (report.freshness.size() < filter.max_entries) {
+      if (report.freshness.size() < max_entries) {
         report.freshness.push_back(std::move(freshness));
       } else {
-        report.entries_dropped += 1;
-        report.truncated = true;
+        drop_entry();
       }
     }
   }

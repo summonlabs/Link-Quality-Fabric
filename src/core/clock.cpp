@@ -19,7 +19,8 @@ namespace lqf {
 namespace {
 
 i64 to_nanos(std::chrono::nanoseconds value) {
-  return static_cast<i64>(value.count());
+  const i64 nanos = value.count();
+  return nanos;
 }
 
 }  // namespace
@@ -41,14 +42,16 @@ ClockReading SystemClock::now() const {
 
 ClockReading ManualClock::now() const {
   ClockReading reading;
-  reading.wall_nanos = wall_nanos_.load(std::memory_order_relaxed);
-  reading.steady_nanos = steady_nanos_.load(std::memory_order_relaxed);
+  const std::lock_guard<std::mutex> guard(mutex_);
+  reading.wall_nanos = wall_nanos_;
+  reading.steady_nanos = steady_nanos_;
   return reading;
 }
 
 void ManualClock::advance_nanos(i64 delta) {
-  wall_nanos_.fetch_add(delta, std::memory_order_relaxed);
-  steady_nanos_.fetch_add(delta, std::memory_order_relaxed);
+  const std::lock_guard<std::mutex> guard(mutex_);
+  wall_nanos_ += delta;
+  steady_nanos_ += delta;
 }
 
 std::shared_ptr<Clock> make_system_clock() { return std::make_shared<SystemClock>(); }

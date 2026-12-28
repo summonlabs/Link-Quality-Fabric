@@ -13,7 +13,8 @@
     include/lqf/transport   frames, sockets, the framed server and client
     apps/lqf                the command line runtime
     examples, benchmarks    consumers of the public API only
-    tests                   one executable, one CTest entry per suite
+    tests                   one executable with one CTest entry per suite, one
+                            executable per contract subject
 
 Dependencies point inward. The domain layer never calls the runtime or the
 transport, and the transport depends only on the runtime facade.
@@ -96,7 +97,8 @@ streams per link, retained records per stream, global retained records,
 deduplication window, batch size, metrics per query, window records, inspection
 entries, frames, decoder strings and items, journal queue depth, record size and
 recovery scan size. Exceeding a limit is a typed refusal, never a silent
-truncation.
+truncation. Evidence of a link generation that is older than every retained one
+is refused as fenced.
 
 ## Failure policy
 

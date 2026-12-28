@@ -32,6 +32,9 @@ const MetricId kRxLevel(MetricFamily::SignalPower, "rx.level");
 
 }  // namespace
 
+// The audit can be compiled out; then there is nothing that could detect.
+#if defined(LQF_LOCK_TRACKING)
+
 LQF_TEST(lock_audit, reentrancy_is_detected) {
   locks::reset_tracking();
   locks::TrackedMutex mutex("probe-reentrant");
@@ -69,6 +72,8 @@ LQF_TEST(lock_audit, order_inversion_is_detected) {
   locks::reset_tracking();
   LQF_CHECK_EQ(locks::violation_count(), std::size_t{0});
 }
+
+#endif
 
 LQF_TEST(lock_audit, runtime_workload_never_trips_the_audit) {
   locks::reset_tracking();

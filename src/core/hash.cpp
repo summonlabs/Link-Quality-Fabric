@@ -22,21 +22,22 @@ namespace {
 
 struct Crc32cTable {
   std::array<u32, 256> entries{};
-
-  Crc32cTable() {
+  constexpr Crc32cTable() {
     constexpr u32 kPolynomial = 0x82F63B78U;
-    for (u32 index = 0; index < 256; ++index) {
+    u32 index = 0;
+    for (u32& entry : entries) {
       u32 value = index;
       for (int bit = 0; bit < 8; ++bit) {
         value = (value & 1U) != 0U ? (value >> 1U) ^ kPolynomial : (value >> 1U);
       }
-      entries[index] = value;
+      entry = value;
+      index += 1;
     }
   }
 };
 
 const Crc32cTable& crc_table() {
-  static const Crc32cTable table;
+  static constexpr Crc32cTable table;
   return table;
 }
 

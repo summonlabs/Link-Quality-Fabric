@@ -25,7 +25,7 @@ namespace {
 
 std::string canonical_declaration(const CapabilityDeclaration& declaration) {
   CodecLimits limits;
-  limits.max_string_bytes = 256;
+  limits.max_string_bytes = 4096;  // the largest max_string_bytes a runtime can declare
   limits.max_items = 4096;
   Writer writer(limits);
   Encoder encoder(writer, limits);
@@ -35,8 +35,17 @@ std::string canonical_declaration(const CapabilityDeclaration& declaration) {
 
 }  // namespace
 
-Status CapabilityRegistry::declare(const CapabilityDeclaration& declaration,
-                                   const MetricCatalog& catalog) {
+CapabilityRegistry::ScopedKey CapabilityRegistry::key_of(
+    const CapabilityDeclaration& declaration) {
+  ScopedKey key;
+  key.source = declaration.source;
+  key.link_scoped = declaration.link_scope.has_value();
+  key.link = declaration.link_scope.value_or(LinkIdentity{});
+  return key;
+}
+
+Status CapabilityRegistry::check(const CapabilityDeclaration& declaration,
+                                 const MetricCatalog& catalog) const {
   ObservationLimits observation_limits;
   observation_limits.max_origin_bytes = limits_.max_string_bytes;
   observation_limits.max_lanes = 4096;
@@ -45,18 +54,12 @@ Status CapabilityRegistry::declare(const CapabilityDeclaration& declaration,
   if (!validation.ok()) {
     return validation;
   }
-  ScopedKey key;
-  key.source = declaration.source;
-  key.link_scoped = declaration.link_scope.has_value();
-  key.link = declaration.link_scope.value_or(LinkIdentity{});
-
-  auto existing = declarations_.find(key);
+  const auto existing = declarations_.find(key_of(declaration));
   if (existing == declarations_.end()) {
     if (declarations_.size() >= limits_.max_capability_declarations) {
       return Status::error(StatusCode::LimitExceeded,
                            "capability declaration capacity reached");
     }
-    declarations_.emplace(key, declaration);
     return Status::success();
   }
   if (declaration.revision < existing->second.revision) {
@@ -72,8 +75,30 @@ Status CapabilityRegistry::declare(const CapabilityDeclaration& declaration,
     return Status::error(StatusCode::IdMismatch,
                          "capability revision re-used with different content");
   }
-  existing->second = declaration;
   return Status::success();
+}
+
+Status CapabilityRegistry::declare(const CapabilityDeclaration& declaration,
+                                   const MetricCatalog& catalog) {
+  const Status admissible = check(declaration, catalog);
+  if (!admissible.ok()) {
+    return admissible;
+  }
+  declarations_.insert_or_assign(key_of(declaration), declaration);
+  return Status::success();
+}
+
+std::size_t CapabilityRegistry::drop_link(const LinkIdentity& link) {
+  std::size_t dropped = 0;
+  for (auto entry = declarations_.begin(); entry != declarations_.end();) {
+    if (entry->first.link_scoped && entry->first.link == link) {
+      entry = declarations_.erase(entry);
+      dropped += 1;
+    } else {
+      ++entry;
+    }
+  }
+  return dropped;
 }
 
 bool CapabilityRegistry::scoped_to(const CapabilityDeclaration& declaration,
@@ -168,7 +193,8 @@ std::optional<MetricCapability> CapabilityRegistry::capability_of(const LinkIden
         return capability;
       }
     }
-    return std::nullopt;
+    // A source may declare some metrics globally and others for this link: the
+    // next declaration of the same source can still cover the metric.
   }
   return std::nullopt;
 }

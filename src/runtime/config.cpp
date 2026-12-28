@@ -128,6 +128,9 @@ Status JournalConfig::validate() const {
   if (!status.ok()) {
     return status;
   }
+  if (max_recovery_bytes == 0) {
+    return Status::error(StatusCode::Invalid, "max_recovery_bytes must be at least 1");
+  }
   if (enabled && path.empty()) {
     return Status::error(StatusCode::Invalid, "a journal path is required when the journal is on");
   }

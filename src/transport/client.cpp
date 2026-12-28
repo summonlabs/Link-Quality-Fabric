@@ -25,6 +25,10 @@ Outcome<FabricClient> FabricClient::connect(const ClientConfig& config) {
   if (config.port == 0) {
     return Status::error(StatusCode::Invalid, "a port is required");
   }
+  if (config.address != "127.0.0.1" && config.address != "localhost") {
+    return Status::error(StatusCode::Unsupported,
+                         "the transport connects to 127.0.0.1 only, not to " + config.address);
+  }
   Outcome<Socket> socket = Socket::connect_loopback(config.port);
   if (!socket.ok()) {
     return socket.status();
@@ -50,7 +54,11 @@ Status FabricClient::send_frame(const Frame& frame) {
   if (!status.ok()) {
     return status;
   }
-  return socket_.send_all(encoded);
+  const Status sent = socket_.send_all(encoded);
+  if (!sent.ok()) {
+    close();
+  }
+  return sent;
 }
 
 Outcome<Frame> FabricClient::receive_frame() {
@@ -92,6 +100,9 @@ Outcome<Frame> FabricClient::request(MessageType type, const std::string& body) 
   }
   Outcome<Frame> reply = receive_frame();
   if (!reply.ok()) {
+    // The rest of this answer may still be on its way. It must never be read as
+    // the answer to the next request, so the connection ends here.
+    close();
     return reply.status();
   }
   if (reply.value().type == MessageType::Error) {
@@ -103,6 +114,7 @@ Outcome<Frame> FabricClient::request(MessageType type, const std::string& body) 
     return Status::error(error.code, error.message);
   }
   if (!message_is_response(reply.value().type)) {
+    close();
     return Status::error(StatusCode::Protocol,
                          std::string("peer replied with a request message: ") +
                              to_string(reply.value().type));
@@ -127,6 +139,7 @@ Status FabricClient::handshake() {
     return reply.status();
   }
   if (reply.value().type != MessageType::Welcome) {
+    close();
     return Status::error(StatusCode::Protocol, "handshake did not receive a welcome message");
   }
   Reader reader(reply.value().body, limits);
@@ -137,10 +150,12 @@ Status FabricClient::handshake() {
     return reader.status();
   }
   if (welcome.accepted == 0) {
+    close();
     return Status::error(StatusCode::Unsupported,
                          "the runtime refused the connection: " + welcome.detail);
   }
   if (welcome.protocol_version != LQF_WIRE_PROTOCOL_VERSION) {
+    close();
     return Status::error(StatusCode::Unsupported,
                          "the runtime speaks protocol version " +
                              text::format_u64(welcome.protocol_version));
@@ -162,6 +177,7 @@ Outcome<CapabilityAck> FabricClient::declare_capability(const CapabilityDeclarat
     return reply.status();
   }
   if (reply.value().type != MessageType::CapabilityAck) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a capability declaration");
   }
   Reader reader(reply.value().body, limits);
@@ -187,6 +203,7 @@ Outcome<PolicyStamp> FabricClient::publish_policy(const PolicyDocument& document
     return reply.status();
   }
   if (reply.value().type != MessageType::PolicyAck) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a policy publication");
   }
   Reader reader(reply.value().body, limits);
@@ -212,6 +229,7 @@ Outcome<BatchOutcome> FabricClient::ingest(const std::vector<Observation>& obser
     return reply.status();
   }
   if (reply.value().type != MessageType::IngestAck) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to an ingest request");
   }
   Reader reader(reply.value().body, limits);
@@ -244,6 +262,7 @@ Outcome<LinkQualityReport> FabricClient::query(const QualityQuery& request_value
     return reply.status();
   }
   if (reply.value().type != MessageType::QualityReport) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a quality query");
   }
   Reader reader(reply.value().body, limits);
@@ -269,6 +288,7 @@ Outcome<WindowResult> FabricClient::window(const WindowQuery& request_value) {
     return reply.status();
   }
   if (reply.value().type != MessageType::WindowReply) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a window query");
   }
   Reader reader(reply.value().body, limits);
@@ -282,7 +302,8 @@ Outcome<WindowResult> FabricClient::window(const WindowQuery& request_value) {
 }
 
 Outcome<Explanation> FabricClient::explain(const QualityQuery& request_value) {
-  const CodecLimits limits = config_.codec;
+  // The rendered text of a report is bounded by the frame, not by a field.
+  const CodecLimits limits = rendered_text_limits(config_.codec, config_.frames);
   Writer writer(limits);
   Encoder encoder(writer, limits);
   encoder.field(request_value);
@@ -294,6 +315,7 @@ Outcome<Explanation> FabricClient::explain(const QualityQuery& request_value) {
     return reply.status();
   }
   if (reply.value().type != MessageType::ExplanationReply) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to an explanation request");
   }
   Reader reader(reply.value().body, limits);
@@ -319,6 +341,7 @@ Outcome<InspectionReport> FabricClient::inspect(const InspectionFilter& filter) 
     return reply.status();
   }
   if (reply.value().type != MessageType::InspectionReply) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to an inspection request");
   }
   Reader reader(reply.value().body, limits);
@@ -346,6 +369,7 @@ Outcome<std::vector<MetricCapabilityView>> FabricClient::capabilities(const Link
     return reply.status();
   }
   if (reply.value().type != MessageType::CapabilitiesReply) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a capability query");
   }
   Reader reader(reply.value().body, limits);
@@ -373,6 +397,7 @@ Outcome<PolicyGenerationRecord> FabricClient::policy_document(PolicyGeneration g
     return reply.status();
   }
   if (reply.value().type != MessageType::PolicyDocumentReply) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a policy document query");
   }
   Reader reader(reply.value().body, limits);
@@ -397,6 +422,7 @@ Outcome<FabricStats> FabricClient::stats() {
     return reply.status();
   }
   if (reply.value().type != MessageType::StatsReply) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a stats request");
   }
   Reader reader(reply.value().body, limits);
@@ -416,6 +442,7 @@ Outcome<FlushAck> FabricClient::flush() {
     return reply.status();
   }
   if (reply.value().type != MessageType::FlushAck) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a flush request");
   }
   Reader reader(reply.value().body, limits);
@@ -435,6 +462,7 @@ Outcome<CompactAck> FabricClient::compact() {
     return reply.status();
   }
   if (reply.value().type != MessageType::CompactAck) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a compaction request");
   }
   Reader reader(reply.value().body, limits);
@@ -462,6 +490,7 @@ Outcome<ShutdownAck> FabricClient::shutdown(const std::string& token) {
     return reply.status();
   }
   if (reply.value().type != MessageType::ShutdownAck) {
+    close();
     return Status::error(StatusCode::Protocol, "unexpected reply to a shutdown request");
   }
   Reader reader(reply.value().body, limits);
